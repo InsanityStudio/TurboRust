@@ -1,0 +1,1673 @@
+/**
+ * TurboRust Rust -> WebAssembly JIT Compiler Frontend (v3)
+ *
+ * Translates non-yielding Scratch warp procedures from `scratch-vm`'s Intermediate
+ * Representation directly into native WebAssembly 1.0 modules via
+ * `turborust_wasm::compile_scratch_ir_to_wasm`, with:
+ * - Zero-overhead `f64.load` / `f64.store` list access shared with `FastListStore`
+ * - Guarded `repeat` & `while`/`repeat until` loops (4,096-iter warp timer check)
+ * - Direct Motion, Pen (geometry + color/params), Looks, and Sensing host calls
+ * - Up to 8-argument nested procedure-to-procedure calls (`OP_CALL_PROC`)
+ * - Rust WASM `StringPool` for `join`, `letter of`, `length`, case-insensitive `=`,
+ *   `contains`, string variables, mixed string lists, and costume-by-name switching
+ * - Compile-time Rust WASM constant folding (`fold_numeric_op`)
+ */
+
+import {
+    compile_scratch_ir_to_wasm as compileIrToWasm,
+    fold_numeric_op as rustFoldNumericOp,
+    StringPool
+} from '../../../wasm/pkg/turborust_wasm.js';
+import fastLists from './turborust-wasm-lists.js';
+import {recordJitCompiled, recordJitError} from './turborust-diagnostics.js';
+
+const {StackOpcode, InputOpcode, InputType} = require('scratch-vm/src/compiler/enums.js');
+
+// --- Compact IR Opcodes (must match wasm/src/jit.rs) ---
+const OP_CONST = 0x01;
+const OP_GET_PARAM = 0x02;
+const OP_GET_VAR = 0x03;
+const OP_ADD = 0x04;
+const OP_SUB = 0x05;
+const OP_MUL = 0x06;
+const OP_DIV = 0x07;
+const OP_MOD = 0x08;
+const OP_ABS = 0x09;
+const OP_FLOOR = 0x0A;
+const OP_CEIL = 0x0B;
+const OP_SQRT = 0x0C;
+const OP_ROUND = 0x0D;
+const OP_SIN = 0x0E;
+const OP_COS = 0x0F;
+const OP_TAN = 0x10;
+const OP_ASIN = 0x11;
+const OP_ACOS = 0x12;
+const OP_ATAN = 0x13;
+const OP_LN = 0x14;
+const OP_LOG10 = 0x15;
+const OP_EXP = 0x16;
+const OP_POW10 = 0x17;
+const OP_RAND_INT = 0x18;
+const OP_RAND_FLOAT = 0x19;
+const OP_LIST_GET = 0x1A;
+const OP_LIST_LEN = 0x1B;
+const OP_LIST_INDEX_OF = 0x1C;
+const OP_LIST_CONTAINS = 0x1D;
+const OP_BOOL_TO_F64 = 0x1E;
+const OP_F64_TO_BOOL = 0x1F;
+
+const OP_LT = 0x20;
+const OP_GT = 0x21;
+const OP_EQ = 0x22;
+const OP_LE = 0x23;
+const OP_GE = 0x24;
+const OP_NE = 0x25;
+const OP_AND = 0x26;
+const OP_OR = 0x27;
+const OP_NOT = 0x28;
+const OP_BOOL_CONST = 0x29;
+
+const OP_SET_VAR = 0x40;
+const OP_LIST_REPLACE = 0x41;
+const OP_LIST_PUSH = 0x42;
+const OP_LIST_DELETE = 0x43;
+const OP_LIST_INSERT = 0x44;
+const OP_LIST_DELETE_ALL = 0x45;
+
+const OP_IF = 0x50;
+const OP_ELSE = 0x51;
+const OP_END = 0x52;
+const OP_REPEAT_BEGIN = 0x53;
+const OP_REPEAT_END = 0x54;
+const OP_WHILE_BEGIN = 0x55;
+const OP_WHILE_COND = 0x56;
+const OP_WHILE_END = 0x57;
+const OP_RETURN_VOID = 0x58;
+const OP_RETURN_F64 = 0x59;
+
+// v2 Motion / Pen / Child-Procedure opcodes
+const OP_MOTION_GET_X = 0x60;
+const OP_MOTION_GET_Y = 0x61;
+const OP_MOTION_GET_DIR = 0x62;
+const OP_MOTION_SET_X = 0x63;
+const OP_MOTION_SET_Y = 0x64;
+const OP_MOTION_SET_XY = 0x65;
+const OP_MOTION_CHANGE_X = 0x66;
+const OP_MOTION_CHANGE_Y = 0x67;
+const OP_MOTION_SET_DIR = 0x68;
+const OP_PEN_DOWN = 0x69;
+const OP_PEN_UP = 0x6A;
+const OP_PEN_CLEAR = 0x6B;
+const OP_PEN_STAMP = 0x6C;
+const OP_PEN_SET_SIZE = 0x6D;
+const OP_CALL_PROC = 0x6E;
+
+// v3 Looks opcodes
+const OP_LOOKS_SHOW = 0x70;
+const OP_LOOKS_HIDE = 0x71;
+const OP_LOOKS_SET_SIZE = 0x72;
+const OP_LOOKS_CHANGE_SIZE = 0x73;
+const OP_LOOKS_GET_SIZE = 0x74;
+const OP_LOOKS_COSTUME_NUM = 0x75;
+const OP_LOOKS_COSTUME_STR = 0x76;
+const OP_LOOKS_NEXT_COSTUME = 0x77;
+const OP_LOOKS_GET_COSTUME_NUM = 0x78;
+const OP_LOOKS_CLEAR_EFFECTS = 0x79;
+const OP_LOOKS_SET_EFFECT = 0x7A;
+const OP_LOOKS_CHANGE_EFFECT = 0x7B;
+
+// v3 Sensing & Pen Color opcodes
+const OP_SENSING_MOUSE_X = 0x80;
+const OP_SENSING_MOUSE_Y = 0x81;
+const OP_SENSING_MOUSE_DOWN = 0x82;
+const OP_SENSING_TIMER = 0x83;
+const OP_SENSING_DAYS_2000 = 0x84;
+const OP_SENSING_KEY_PRESSED = 0x85;
+const OP_PEN_CHANGE_SIZE = 0x86;
+const OP_PEN_SET_COLOR_NUM = 0x87;
+const OP_PEN_SET_PARAM = 0x88;
+const OP_PEN_CHANGE_PARAM = 0x89;
+
+// v3 Rust StringPool opcodes
+const OP_STR_CONST = 0x90;
+const OP_STR_GET_VAR = 0x91;
+const OP_STR_SET_VAR = 0x92;
+const OP_STR_JOIN = 0x93;
+const OP_STR_LETTER = 0x94;
+const OP_STR_LEN = 0x95;
+const OP_STR_EQ = 0x96;
+const OP_STR_CONTAINS = 0x97;
+const OP_NUM_TO_STR = 0x98;
+const OP_STR_TO_NUM = 0x99;
+const OP_LIST_GET_STR = 0x9A;
+const OP_LIST_PUSH_STR = 0x9B;
+const OP_LIST_REPLACE_STR = 0x9C;
+const OP_STR_TO_BOOL = 0x9D;
+const OP_LOOKS_GET_COSTUME_NAME = 0x9E;
+const OP_SENSING_KEY_PRESSED_STR = 0x9F;
+
+const LOOKS_EFFECTS = ['color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost'];
+const PEN_PARAMS = ['color', 'saturation', 'brightness', 'transparency'];
+
+const FOLD_BINARY_OPS = {
+    [InputOpcode.OP_ADD]: 1,
+    [InputOpcode.OP_SUBTRACT]: 2,
+    [InputOpcode.OP_MULTIPLY]: 3,
+    [InputOpcode.OP_DIVIDE]: 4,
+    [InputOpcode.OP_MOD]: 5
+};
+const FOLD_UNARY_OPS = {
+    [InputOpcode.OP_ABS]: 10,
+    [InputOpcode.OP_FLOOR]: 11,
+    [InputOpcode.OP_CEILING]: 12,
+    [InputOpcode.OP_SQRT]: 13,
+    [InputOpcode.OP_ROUND]: 14,
+    [InputOpcode.OP_SIN]: 15,
+    [InputOpcode.OP_COS]: 16,
+    [InputOpcode.OP_TAN]: 17,
+    [InputOpcode.OP_ASIN]: 18,
+    [InputOpcode.OP_ACOS]: 19,
+    [InputOpcode.OP_ATAN]: 20,
+    [InputOpcode.OP_LOG_E]: 21,
+    [InputOpcode.OP_LOG_10]: 22,
+    [InputOpcode.OP_POW_E]: 23,
+    [InputOpcode.OP_POW_10]: 24
+};
+
+const DEG_TO_RAD = Math.PI / 180;
+const RAD_TO_DEG = 180 / Math.PI;
+const DAYS_2000_MS = Date.UTC(2000, 0, 1);
+
+const scratchSin = (deg) => Math.round(Math.sin(deg * DEG_TO_RAD) * 1e10) / 1e10;
+const scratchCos = (deg) => Math.round(Math.cos(deg * DEG_TO_RAD) * 1e10) / 1e10;
+const scratchTan = (deg) => {
+    const m = ((deg % 360) + 360) % 360;
+    if (m === 90) return Infinity;
+    if (m === 270) return -Infinity;
+    return Math.round(Math.tan(deg * DEG_TO_RAD) * 1e10) / 1e10;
+};
+const scratchAsin = (v) => Math.asin(v) * RAD_TO_DEG;
+const scratchAcos = (v) => Math.acos(v) * RAD_TO_DEG;
+const scratchAtan = (v) => Math.atan(v) * RAD_TO_DEG;
+const scratchLn = (v) => Math.log(v);
+const scratchLog10 = (v) => Math.log(v) / Math.LN10;
+const scratchExp = (v) => Math.exp(v);
+const scratchPow10 = (v) => Math.pow(10, v);
+const scratchDaysSince2000 = () => (Date.now() - DAYS_2000_MS) / 86400000;
+const scratchRand = (low, high, isInt) => {
+    if (isInt) {
+        if (low > high) {
+            const t = low;
+            low = high;
+            high = t;
+        }
+        return Math.floor(Math.random() * (high - low + 1)) + low;
+    }
+    return (Math.random() * (high - low)) + low;
+};
+
+/** @type {StringPool|null} */
+let sharedStringPool = null;
+let activePoolDepth = 0;
+
+const getStringPool = () => {
+    if (!sharedStringPool && fastLists.isWasmReady()) {
+        try {
+            sharedStringPool = new StringPool();
+            fastLists.syncAllViewsAfterJit();
+        } catch (_) {
+            sharedStringPool = null;
+        }
+    }
+    return sharedStringPool;
+};
+
+const varKey = (variable) => (variable ? `${variable.scope}:${variable.id}` : '');
+
+const isStringProducingInput = (input) => {
+    if (!input) return false;
+    const op = input.opcode;
+    if (
+        op === InputOpcode.OP_JOIN ||
+        op === InputOpcode.OP_LETTER_OF ||
+        op === InputOpcode.LOOKS_COSTUME_NAME ||
+        op === InputOpcode.CAST_STRING
+    ) {
+        return true;
+    }
+    if (op === InputOpcode.CONSTANT) {
+        const v = input.inputs && input.inputs.value;
+        if (typeof v === 'string') {
+            if (v.trim() === '') return true;
+            if (!Number.isFinite(Number(v))) return true;
+        }
+    }
+    return false;
+};
+
+/**
+ * Pre-scans a procedure's IR stack to find which Scratch variables ever interact with
+ * string expressions, so pure numeric variables stay in fast `f64` WASM registers while
+ * string/mixed variables route cleanly through the Rust `StringPool`.
+ */
+const scanStringVars = (stack) => {
+    const strVars = new Set();
+    const walkInput = (inp, expectStr) => {
+        if (!inp || !inp.inputs) return;
+        const op = inp.opcode;
+        const n = inp.inputs;
+        if (op === InputOpcode.VAR_GET && expectStr && n.variable) {
+            strVars.add(varKey(n.variable));
+            return;
+        }
+        if (op === InputOpcode.OP_JOIN) {
+            walkInput(n.left, true);
+            walkInput(n.right, true);
+            return;
+        }
+        if (op === InputOpcode.OP_LETTER_OF) {
+            walkInput(n.string, true);
+            walkInput(n.letter, false);
+            return;
+        }
+        if (op === InputOpcode.OP_LENGTH) {
+            walkInput(n.string, true);
+            return;
+        }
+        if (op === InputOpcode.OP_CONTAINS) {
+            walkInput(n.string, true);
+            walkInput(n.contains, true);
+            return;
+        }
+        if (op === InputOpcode.OP_EQUALS) {
+            const anyStr = isStringProducingInput(n.left) || isStringProducingInput(n.right);
+            walkInput(n.left, anyStr);
+            walkInput(n.right, anyStr);
+            return;
+        }
+        if (op === InputOpcode.CAST_STRING) {
+            walkInput(n.target, true);
+            return;
+        }
+        for (const v of Object.values(n)) {
+            if (v && typeof v === 'object') {
+                if (Array.isArray(v)) v.forEach(item => walkInput(item, false));
+                else if (v.opcode) walkInput(v, false);
+            }
+        }
+    };
+    const walkStack = (st) => {
+        if (!st || !Array.isArray(st.blocks)) return;
+        for (let i = 0; i < st.blocks.length; i++) {
+            const b = st.blocks[i];
+            if (!b || !b.inputs) continue;
+            const op = b.opcode;
+            const n = b.inputs;
+            if (op === StackOpcode.VAR_SET && n.variable) {
+                const isStrVal = isStringProducingInput(n.value);
+                if (isStrVal) {
+                    strVars.add(varKey(n.variable));
+                }
+                walkInput(n.value, isStrVal);
+            } else if (op === StackOpcode.CONTROL_IF_ELSE) {
+                walkInput(n.condition, false);
+                walkStack(n.whenTrue);
+                walkStack(n.whenFalse);
+            } else if (op === StackOpcode.CONTROL_REPEAT) {
+                walkInput(n.times, false);
+                walkStack(n.do);
+            } else if (op === StackOpcode.CONTROL_WHILE) {
+                walkInput(n.condition, false);
+                walkStack(n.do);
+            } else if (op === StackOpcode.LOOKS_COSTUME_SET) {
+                walkInput(n.costume, isStringProducingInput(n.costume));
+            } else {
+                for (const v of Object.values(n)) {
+                    if (v && typeof v === 'object') {
+                        if (v.blocks) walkStack(v);
+                        else if (Array.isArray(v)) v.forEach(item => walkInput(item, false));
+                        else if (v.opcode) walkInput(v, false);
+                    }
+                }
+            }
+        }
+    };
+    walkStack(stack);
+    return strVars;
+};
+
+/**
+ * Compile-time constant evaluator backed by Rust WASM `fold_numeric_op`.
+ * Returns a finite number if the expression tree is purely constant, otherwise `null`.
+ */
+const tryFoldNumericConstant = (input) => {
+    if (!input || !input.inputs) return null;
+    const op = input.opcode;
+    const n = input.inputs;
+    if (op === InputOpcode.CONSTANT) {
+        const v = n.value;
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+        if (typeof v === 'boolean') return v ? 1 : 0;
+        if (typeof v === 'string' && v.trim() !== '') {
+            const num = Number(v);
+            if (Number.isFinite(num)) return num;
+        }
+        return null;
+    }
+    if (
+        op === InputOpcode.CAST_NUMBER ||
+        op === InputOpcode.CAST_NUMBER_INDEX ||
+        op === InputOpcode.CAST_NUMBER_OR_NAN
+    ) {
+        return tryFoldNumericConstant(n.target);
+    }
+    const binId = FOLD_BINARY_OPS[op];
+    if (binId !== undefined) {
+        const la = tryFoldNumericConstant(n.left);
+        if (la === null) return null;
+        const rb = tryFoldNumericConstant(n.right);
+        if (rb === null) return null;
+        const res = rustFoldNumericOp(binId, la, rb);
+        return Number.isFinite(res) ? res : null;
+    }
+    const unId = FOLD_UNARY_OPS[op];
+    if (unId !== undefined) {
+        const a = tryFoldNumericConstant(n.value);
+        if (a === null) return null;
+        const res = rustFoldNumericOp(unId, a, 0);
+        return Number.isFinite(res) ? res : null;
+    }
+    return null;
+};
+
+class IrEncoder {
+    constructor (numParams, hasReturn, strVarKeys) {
+        this.numParams = numParams;
+        this.hasReturn = hasReturn;
+        this.strVarKeys = strVarKeys || new Set();
+        this.bytes = [0, 0, 0, 0, hasReturn ? 1 : 0, 0];
+        this.consts = [];
+        this.constMap = new Map();
+        /** @type {Array<{scope: string, id: string, name: string}>} */
+        this.vars = [];
+        this.varMap = new Map();
+        /** @type {Array<{scope: string, id: string, name: string}>} */
+        this.strVars = [];
+        this.strVarMap = new Map();
+        /** @type {Array<string>} */
+        this.strConsts = [];
+        this.strConstMap = new Map();
+        /** @type {Array<string>} */
+        this.keyConsts = [];
+        this.keyConstMap = new Map();
+        /** @type {Array<{scope: string, id: string, name: string, mutated: boolean, hasStrings: boolean}>} */
+        this.lists = [];
+        this.listMap = new Map();
+        /** @type {Array<string>} */
+        this.childProcs = [];
+        this.childProcMap = new Map();
+        this.repeatSlots = 0;
+        this.maxRepeatSlots = 0;
+        this.loopCount = 0;
+        this.loopDepth = 0;
+        this.strOpsInLoops = 0;
+        this.blockCount = 0;
+        this.usesStrings = false;
+        this.failed = false;
+    }
+
+    fail () {
+        this.failed = true;
+        return false;
+    }
+
+    getChildProcSlot (variant) {
+        if (!variant) return (this.fail(), 0);
+        let slot = this.childProcMap.get(variant);
+        if (slot === undefined) {
+            if (this.childProcs.length >= 64) return (this.fail(), 0);
+            slot = this.childProcs.length;
+            this.childProcs.push(variant);
+            this.childProcMap.set(variant, slot);
+        }
+        return slot;
+    }
+
+    addConst (num) {
+        const key = Object.is(num, -0) ? '-0' : String(num);
+        let idx = this.constMap.get(key);
+        if (idx === undefined) {
+            if (this.consts.length >= 65535) return (this.fail(), 0);
+            idx = this.consts.length;
+            this.consts.push(num);
+            this.constMap.set(key, idx);
+        }
+        return idx;
+    }
+
+    emitConst (num) {
+        const idx = this.addConst(num);
+        if (this.failed) return false;
+        this.bytes.push(OP_CONST, idx & 0xFF, (idx >> 8) & 0xFF);
+        return true;
+    }
+
+    addStrConst (str) {
+        const s = String(str);
+        this.usesStrings = true;
+        let idx = this.strConstMap.get(s);
+        if (idx === undefined) {
+            if (this.strConsts.length >= 65535) return (this.fail(), 0);
+            idx = this.strConsts.length;
+            this.strConsts.push(s);
+            this.strConstMap.set(s, idx);
+        }
+        return idx;
+    }
+
+    emitStrConst (str) {
+        const idx = this.addStrConst(str);
+        if (this.failed) return false;
+        this.bytes.push(OP_STR_CONST, idx & 0xFF, (idx >> 8) & 0xFF);
+        return true;
+    }
+
+    addKeyConst (keyName) {
+        const s = String(keyName);
+        let idx = this.keyConstMap.get(s);
+        if (idx === undefined) {
+            if (this.keyConsts.length >= 255) return (this.fail(), 0);
+            idx = this.keyConsts.length;
+            this.keyConsts.push(s);
+            this.keyConstMap.set(s, idx);
+        }
+        return idx;
+    }
+
+    getVarSlot (variable) {
+        if (!variable || !variable.id || variable.isCloud) return (this.fail(), 0);
+        const key = varKey(variable);
+        let slot = this.varMap.get(key);
+        if (slot === undefined) {
+            if (this.vars.length >= 246) return (this.fail(), 0);
+            slot = this.vars.length;
+            this.vars.push({scope: variable.scope, id: variable.id, name: variable.name});
+            this.varMap.set(key, slot);
+        }
+        return slot;
+    }
+
+    getStrVarSlot (variable) {
+        if (!variable || !variable.id || variable.isCloud) return (this.fail(), 0);
+        this.usesStrings = true;
+        const key = varKey(variable);
+        let slot = this.strVarMap.get(key);
+        if (slot === undefined) {
+            if (this.strVars.length >= 64) return (this.fail(), 0);
+            slot = this.strVars.length;
+            this.strVars.push({scope: variable.scope, id: variable.id, name: variable.name});
+            this.strVarMap.set(key, slot);
+        }
+        return slot;
+    }
+
+    getListSlot (list, isMutated, isStr = false) {
+        if (!list || !list.id) return (this.fail(), 0);
+        const key = `${list.scope}:${list.id}`;
+        let slot = this.listMap.get(key);
+        if (slot === undefined) {
+            if (this.lists.length >= 64) return (this.fail(), 0);
+            slot = this.lists.length;
+            this.lists.push({
+                scope: list.scope,
+                id: list.id,
+                name: list.name,
+                mutated: !!isMutated,
+                hasNumeric: !isStr,
+                hasStrings: !!isStr
+            });
+            this.listMap.set(key, slot);
+        } else {
+            if (isMutated) this.lists[slot].mutated = true;
+            if (isStr) this.lists[slot].hasStrings = true;
+            else this.lists[slot].hasNumeric = true;
+        }
+        return slot;
+    }
+
+    isBooleanInput (input) {
+        if (!input) return false;
+        const op = input.opcode;
+        return (
+            op === InputOpcode.OP_LT ||
+            op === InputOpcode.OP_LESS ||
+            op === InputOpcode.OP_GREATER ||
+            op === InputOpcode.OP_EQUALS ||
+            op === InputOpcode.OP_AND ||
+            op === InputOpcode.OP_OR ||
+            op === InputOpcode.OP_NOT ||
+            op === InputOpcode.OP_CONTAINS ||
+            op === InputOpcode.LIST_CONTAINS ||
+            op === InputOpcode.SENSING_MOUSE_DOWN ||
+            op === InputOpcode.SENSING_KEY_DOWN ||
+            op === InputOpcode.CAST_BOOLEAN ||
+            (op === InputOpcode.CONSTANT && typeof input.inputs.value === 'boolean')
+        );
+    }
+
+    /**
+     * Returns true iff `input` is guaranteed to evaluate to an `f64` number inside our
+     * compiled WASM function (accounting for entry-time numeric guards on params/vars).
+     */
+    isGuaranteedNumeric (input) {
+        if (!input) return false;
+        const op = input.opcode;
+        const n = input.inputs;
+        if (op === InputOpcode.CONSTANT) {
+            if (typeof n.value === 'number') return true;
+            if (typeof n.value === 'string' && n.value.trim() !== '' && Number.isFinite(Number(n.value))) {
+                return true;
+            }
+            return false;
+        }
+        if (op === InputOpcode.VAR_GET) {
+            return n.variable && !this.strVarKeys.has(varKey(n.variable));
+        }
+        if (op === InputOpcode.PROCEDURE_ARGUMENT) {
+            return true;
+        }
+        if (
+            op === InputOpcode.CAST_NUMBER ||
+            op === InputOpcode.CAST_NUMBER_INDEX ||
+            op === InputOpcode.CAST_NUMBER_OR_NAN ||
+            op === InputOpcode.OP_ADD ||
+            op === InputOpcode.OP_SUBTRACT ||
+            op === InputOpcode.OP_MULTIPLY ||
+            op === InputOpcode.OP_DIVIDE ||
+            op === InputOpcode.OP_MOD ||
+            op === InputOpcode.OP_ABS ||
+            op === InputOpcode.OP_FLOOR ||
+            op === InputOpcode.OP_CEILING ||
+            op === InputOpcode.OP_SQRT ||
+            op === InputOpcode.OP_ROUND ||
+            op === InputOpcode.OP_SIN ||
+            op === InputOpcode.OP_COS ||
+            op === InputOpcode.OP_TAN ||
+            op === InputOpcode.OP_ASIN ||
+            op === InputOpcode.OP_ACOS ||
+            op === InputOpcode.OP_ATAN ||
+            op === InputOpcode.OP_LOG_E ||
+            op === InputOpcode.OP_LOG_10 ||
+            op === InputOpcode.OP_POW_E ||
+            op === InputOpcode.OP_POW_10 ||
+            op === InputOpcode.OP_RANDOM ||
+            op === InputOpcode.OP_LENGTH ||
+            op === InputOpcode.LIST_LENGTH ||
+            op === InputOpcode.LIST_INDEX_OF ||
+            op === InputOpcode.MOTION_X_GET ||
+            op === InputOpcode.MOTION_Y_GET ||
+            op === InputOpcode.MOTION_DIRECTION_GET ||
+            op === InputOpcode.LOOKS_SIZE_GET ||
+            op === InputOpcode.LOOKS_COSTUME_NUMBER ||
+            op === InputOpcode.SENSING_MOUSE_X ||
+            op === InputOpcode.SENSING_MOUSE_Y ||
+            op === InputOpcode.SENSING_TIMER_GET ||
+            op === InputOpcode.SENSING_TIME_DAYS_SINCE_2000
+        ) {
+            return true;
+        }
+        return false;
+    }
+
+    emitString (input) {
+        if (this.failed || !input) return this.fail();
+        this.usesStrings = true;
+        if (this.loopDepth > 0) {
+            this.strOpsInLoops++;
+        }
+        const op = input.opcode;
+        const node = input.inputs;
+
+        switch (op) {
+        case InputOpcode.CONSTANT:
+            return this.emitStrConst(node.value);
+        case InputOpcode.CAST_STRING:
+            return this.emitString(node.target);
+        case InputOpcode.VAR_GET: {
+            if (node.variable && this.strVarKeys.has(varKey(node.variable))) {
+                const slot = this.getStrVarSlot(node.variable);
+                if (this.failed) return false;
+                this.bytes.push(OP_STR_GET_VAR, slot);
+                return true;
+            }
+            return this.emitNumber(input) && (this.bytes.push(OP_NUM_TO_STR), true);
+        }
+        case InputOpcode.OP_JOIN:
+            return this.emitString(node.left) && this.emitString(node.right) && (this.bytes.push(OP_STR_JOIN), true);
+        case InputOpcode.OP_LETTER_OF:
+            return this.emitString(node.string) && this.emitNumber(node.letter) && (this.bytes.push(OP_STR_LETTER), true);
+        case InputOpcode.LOOKS_COSTUME_NAME:
+            this.bytes.push(OP_LOOKS_GET_COSTUME_NAME);
+            return true;
+        case InputOpcode.LIST_GET: {
+            if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
+                return this.fail();
+            }
+            const slot = this.getListSlot(node.list, false, true);
+            if (this.failed) return false;
+            return this.emitNumber(node.index) && (this.bytes.push(OP_LIST_GET_STR, slot), true);
+        }
+        default:
+            return this.emitNumber(input) && (this.bytes.push(OP_NUM_TO_STR), true);
+        }
+    }
+
+    emitNumber (input) {
+        if (this.failed || !input) return this.fail();
+
+        // Rust WASM compile-time constant folding for pure constant arithmetic/trig trees!
+        if (input.opcode !== InputOpcode.CONSTANT) {
+            const folded = tryFoldNumericConstant(input);
+            if (folded !== null) {
+                return this.emitConst(folded);
+            }
+        }
+
+        if (this.isBooleanInput(input)) {
+            if (!this.emitBool(input)) return false;
+            this.bytes.push(OP_BOOL_TO_F64);
+            return true;
+        }
+
+        const op = input.opcode;
+        const node = input.inputs;
+
+        switch (op) {
+        case InputOpcode.CONSTANT: {
+            const v = node.value;
+            if (typeof v === 'number' && Number.isFinite(v)) {
+                return this.emitConst(v);
+            }
+            if (typeof v === 'boolean') {
+                return this.emitConst(v ? 1 : 0);
+            }
+            if (typeof v === 'string') {
+                if (v.trim() === '') return this.emitConst(0);
+                const n = Number(v);
+                if (Number.isFinite(n)) return this.emitConst(n);
+                return this.emitConst(0);
+            }
+            return this.fail();
+        }
+        case InputOpcode.CAST_NUMBER:
+        case InputOpcode.CAST_NUMBER_INDEX:
+        case InputOpcode.CAST_NUMBER_OR_NAN:
+            if (isStringProducingInput(node.target)) {
+                return this.emitString(node.target) && (this.bytes.push(OP_STR_TO_NUM), true);
+            }
+            return this.emitNumber(node.target);
+
+        case InputOpcode.PROCEDURE_ARGUMENT:
+            if (node.index < 0 || node.index >= this.numParams) return this.fail();
+            this.bytes.push(OP_GET_PARAM, node.index);
+            return true;
+
+        case InputOpcode.VAR_GET: {
+            if (node.variable && this.strVarKeys.has(varKey(node.variable))) {
+                const slot = this.getStrVarSlot(node.variable);
+                if (this.failed) return false;
+                this.bytes.push(OP_STR_GET_VAR, slot, OP_STR_TO_NUM);
+                return true;
+            }
+            const slot = this.getVarSlot(node.variable);
+            if (this.failed) return false;
+            this.bytes.push(OP_GET_VAR, slot);
+            return true;
+        }
+
+        case InputOpcode.OP_ADD:
+            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_ADD), true);
+        case InputOpcode.OP_SUBTRACT:
+            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_SUB), true);
+        case InputOpcode.OP_MULTIPLY:
+            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_MUL), true);
+        case InputOpcode.OP_DIVIDE:
+            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_DIV), true);
+        case InputOpcode.OP_MOD:
+            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_MOD), true);
+
+        case InputOpcode.OP_ABS:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_ABS), true);
+        case InputOpcode.OP_FLOOR:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_FLOOR), true);
+        case InputOpcode.OP_CEILING:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_CEIL), true);
+        case InputOpcode.OP_SQRT:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_SQRT), true);
+        case InputOpcode.OP_ROUND:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_ROUND), true);
+        case InputOpcode.OP_SIN:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_SIN), true);
+        case InputOpcode.OP_COS:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_COS), true);
+        case InputOpcode.OP_TAN:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_TAN), true);
+        case InputOpcode.OP_ASIN:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_ASIN), true);
+        case InputOpcode.OP_ACOS:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_ACOS), true);
+        case InputOpcode.OP_ATAN:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_ATAN), true);
+        case InputOpcode.OP_LOG_E:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_LN), true);
+        case InputOpcode.OP_LOG_10:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_LOG10), true);
+        case InputOpcode.OP_POW_E:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_EXP), true);
+        case InputOpcode.OP_POW_10:
+            return this.emitNumber(node.value) && (this.bytes.push(OP_POW10), true);
+
+        case InputOpcode.OP_LENGTH:
+            return this.emitString(node.string) && (this.bytes.push(OP_STR_LEN), true);
+
+        case InputOpcode.OP_JOIN:
+        case InputOpcode.OP_LETTER_OF:
+            return this.emitString(input) && (this.bytes.push(OP_STR_TO_NUM), true);
+
+        case InputOpcode.OP_RANDOM:
+            if (node.useInts) {
+                return this.emitNumber(node.low) && this.emitNumber(node.high) && (this.bytes.push(OP_RAND_INT), true);
+            }
+            if (node.useFloats) {
+                return this.emitNumber(node.low) && this.emitNumber(node.high) && (this.bytes.push(OP_RAND_FLOAT), true);
+            }
+            return this.fail();
+
+        case InputOpcode.LIST_GET: {
+            if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
+                return this.fail();
+            }
+            const slot = this.getListSlot(node.list, false);
+            if (this.failed) return false;
+            return this.emitNumber(node.index) && (this.bytes.push(OP_LIST_GET, slot), true);
+        }
+        case InputOpcode.LIST_LENGTH: {
+            const slot = this.getListSlot(node.list, false);
+            if (this.failed) return false;
+            this.bytes.push(OP_LIST_LEN, slot);
+            return true;
+        }
+        case InputOpcode.LIST_INDEX_OF: {
+            const slot = this.getListSlot(node.list, false);
+            if (this.failed) return false;
+            return this.emitNumber(node.item) && (this.bytes.push(OP_LIST_INDEX_OF, slot), true);
+        }
+        case InputOpcode.MOTION_X_GET:
+            this.bytes.push(OP_MOTION_GET_X);
+            return true;
+        case InputOpcode.MOTION_Y_GET:
+            this.bytes.push(OP_MOTION_GET_Y);
+            return true;
+        case InputOpcode.MOTION_DIRECTION_GET:
+            this.bytes.push(OP_MOTION_GET_DIR);
+            return true;
+        case InputOpcode.LOOKS_SIZE_GET:
+            this.bytes.push(OP_LOOKS_GET_SIZE);
+            return true;
+        case InputOpcode.LOOKS_COSTUME_NUMBER:
+            this.bytes.push(OP_LOOKS_GET_COSTUME_NUM);
+            return true;
+        case InputOpcode.SENSING_MOUSE_X:
+            this.bytes.push(OP_SENSING_MOUSE_X);
+            return true;
+        case InputOpcode.SENSING_MOUSE_Y:
+            this.bytes.push(OP_SENSING_MOUSE_Y);
+            return true;
+        case InputOpcode.SENSING_TIMER_GET:
+            this.bytes.push(OP_SENSING_TIMER);
+            return true;
+        case InputOpcode.SENSING_TIME_DAYS_SINCE_2000:
+            this.bytes.push(OP_SENSING_DAYS_2000);
+            return true;
+        default:
+            return this.fail();
+        }
+    }
+
+    emitBool (input) {
+        if (this.failed || !input) return this.fail();
+        const op = input.opcode;
+        const node = input.inputs;
+
+        switch (op) {
+        case InputOpcode.CONSTANT:
+            if (typeof node.value === 'boolean') {
+                this.bytes.push(OP_BOOL_CONST, node.value ? 1 : 0);
+                return true;
+            }
+            if (typeof node.value === 'number') {
+                this.bytes.push(OP_BOOL_CONST, (node.value !== 0 && !Number.isNaN(node.value)) ? 1 : 0);
+                return true;
+            }
+            if (typeof node.value === 'string') {
+                const lower = node.value.toLowerCase();
+                const truthy = lower !== '' && lower !== '0' && lower !== 'false';
+                this.bytes.push(OP_BOOL_CONST, truthy ? 1 : 0);
+                return true;
+            }
+            return this.fail();
+
+        case InputOpcode.CAST_BOOLEAN:
+            if (this.isBooleanInput(node.target)) return this.emitBool(node.target);
+            if (this.isGuaranteedNumeric(node.target)) {
+                return this.emitNumber(node.target) && (this.bytes.push(OP_F64_TO_BOOL), true);
+            }
+            return this.emitString(node.target) && (this.bytes.push(OP_STR_TO_BOOL), true);
+
+        case InputOpcode.OP_LESS:
+            if (!this.isGuaranteedNumeric(node.left) || !this.isGuaranteedNumeric(node.right)) return this.fail();
+            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_LT), true);
+
+        case InputOpcode.OP_GREATER:
+            if (!this.isGuaranteedNumeric(node.left) || !this.isGuaranteedNumeric(node.right)) return this.fail();
+            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_GT), true);
+
+        case InputOpcode.OP_EQUALS:
+            if (this.isGuaranteedNumeric(node.left) && this.isGuaranteedNumeric(node.right)) {
+                return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_EQ), true);
+            }
+            // String / mixed equality via Rust StringPool::equals_ci (exact Scratch semantics!)
+            return this.emitString(node.left) && this.emitString(node.right) && (this.bytes.push(OP_STR_EQ), true);
+
+        case InputOpcode.OP_CONTAINS:
+            return this.emitString(node.string) && this.emitString(node.contains) && (this.bytes.push(OP_STR_CONTAINS), true);
+
+        case InputOpcode.OP_AND:
+            return this.emitBool(node.left) && this.emitBool(node.right) && (this.bytes.push(OP_AND), true);
+        case InputOpcode.OP_OR:
+            return this.emitBool(node.left) && this.emitBool(node.right) && (this.bytes.push(OP_OR), true);
+        case InputOpcode.OP_NOT:
+            return this.emitBool(node.operand) && (this.bytes.push(OP_NOT), true);
+
+        case InputOpcode.SENSING_MOUSE_DOWN:
+            this.bytes.push(OP_SENSING_MOUSE_DOWN);
+            return true;
+
+        case InputOpcode.SENSING_KEY_DOWN:
+            if (node.key && node.key.opcode === InputOpcode.CONSTANT) {
+                const keySlot = this.addKeyConst(node.key.inputs.value);
+                if (this.failed) return false;
+                this.bytes.push(OP_SENSING_KEY_PRESSED, keySlot);
+                return true;
+            }
+            return this.emitString(node.key) && (this.bytes.push(OP_SENSING_KEY_PRESSED_STR), true);
+
+        case InputOpcode.LIST_CONTAINS: {
+            if (!this.isGuaranteedNumeric(node.item)) return this.fail();
+            const slot = this.getListSlot(node.list, false);
+            if (this.failed) return false;
+            return this.emitNumber(node.item) && (this.bytes.push(OP_LIST_CONTAINS, slot), true);
+        }
+        default:
+            if (this.isGuaranteedNumeric(input)) {
+                return this.emitNumber(input) && (this.bytes.push(OP_F64_TO_BOOL), true);
+            }
+            return this.fail();
+        }
+    }
+
+    emitStack (stack) {
+        if (!stack || !Array.isArray(stack.blocks)) return true;
+        for (let i = 0; i < stack.blocks.length; i++) {
+            if (!this.emitBlock(stack.blocks[i])) return false;
+        }
+        return !this.failed;
+    }
+
+    emitBlock (block) {
+        if (this.failed || !block) return false;
+        this.blockCount++;
+        const op = block.opcode;
+        const node = block.inputs;
+
+        switch (op) {
+        case StackOpcode.NOP:
+            return true;
+
+        case StackOpcode.VAR_SET: {
+            if (node.variable && this.strVarKeys.has(varKey(node.variable))) {
+                const slot = this.getStrVarSlot(node.variable);
+                if (this.failed) return false;
+                return this.emitString(node.value) && (this.bytes.push(OP_STR_SET_VAR, slot), true);
+            }
+            const slot = this.getVarSlot(node.variable);
+            if (this.failed) return false;
+            return this.emitNumber(node.value) && (this.bytes.push(OP_SET_VAR, slot), true);
+        }
+
+        case StackOpcode.LIST_REPLACE: {
+            if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
+                return this.fail();
+            }
+            if (isStringProducingInput(node.item)) {
+                const slot = this.getListSlot(node.list, true, true);
+                if (this.failed) return false;
+                return (
+                    this.emitNumber(node.index) &&
+                    this.emitString(node.item) &&
+                    (this.bytes.push(OP_LIST_REPLACE_STR, slot), true)
+                );
+            }
+            const slot = this.getListSlot(node.list, true);
+            if (this.failed) return false;
+            return (
+                this.emitNumber(node.index) &&
+                this.emitNumber(node.item) &&
+                (this.bytes.push(OP_LIST_REPLACE, slot), true)
+            );
+        }
+
+        case StackOpcode.LIST_ADD: {
+            if (isStringProducingInput(node.item)) {
+                const slot = this.getListSlot(node.list, true, true);
+                if (this.failed) return false;
+                return this.emitString(node.item) && (this.bytes.push(OP_LIST_PUSH_STR, slot), true);
+            }
+            const slot = this.getListSlot(node.list, true);
+            if (this.failed) return false;
+            return this.emitNumber(node.item) && (this.bytes.push(OP_LIST_PUSH, slot), true);
+        }
+
+        case StackOpcode.LIST_DELETE: {
+            if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
+                return this.fail();
+            }
+            const slot = this.getListSlot(node.list, true);
+            if (this.failed) return false;
+            return this.emitNumber(node.index) && (this.bytes.push(OP_LIST_DELETE, slot), true);
+        }
+
+        case StackOpcode.LIST_INSERT: {
+            if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
+                return this.fail();
+            }
+            const slot = this.getListSlot(node.list, true);
+            if (this.failed) return false;
+            return (
+                this.emitNumber(node.index) &&
+                this.emitNumber(node.item) &&
+                (this.bytes.push(OP_LIST_INSERT, slot), true)
+            );
+        }
+
+        case StackOpcode.LIST_DELETE_ALL: {
+            const slot = this.getListSlot(node.list, true);
+            if (this.failed) return false;
+            this.bytes.push(OP_LIST_DELETE_ALL, slot);
+            return true;
+        }
+
+        case StackOpcode.CONTROL_IF_ELSE: {
+            if (!this.emitBool(node.condition)) return false;
+            this.bytes.push(OP_IF);
+            if (!this.emitStack(node.whenTrue)) return false;
+            if (node.whenFalse && node.whenFalse.blocks && node.whenFalse.blocks.length > 0) {
+                this.bytes.push(OP_ELSE);
+                if (!this.emitStack(node.whenFalse)) return false;
+            }
+            this.bytes.push(OP_END);
+            return true;
+        }
+
+        case StackOpcode.CONTROL_REPEAT: {
+            if (this.repeatSlots >= 64) return this.fail();
+            this.loopCount++;
+            const slot = this.repeatSlots++;
+            if (this.repeatSlots > this.maxRepeatSlots) {
+                this.maxRepeatSlots = this.repeatSlots;
+            }
+            if (!this.emitNumber(node.times)) return false;
+            this.bytes.push(OP_REPEAT_BEGIN, slot);
+            this.loopDepth++;
+            const ok = this.emitStack(node.do);
+            this.loopDepth--;
+            if (!ok) return false;
+            this.bytes.push(OP_REPEAT_END, slot);
+            this.repeatSlots--;
+            return true;
+        }
+
+        case StackOpcode.CONTROL_WHILE: {
+            this.loopCount++;
+            this.bytes.push(OP_WHILE_BEGIN);
+            this.loopDepth++;
+            const condOk = this.emitBool(node.condition);
+            if (!condOk) {
+                this.loopDepth--;
+                return false;
+            }
+            this.bytes.push(OP_WHILE_COND);
+            const bodyOk = this.emitStack(node.do);
+            this.loopDepth--;
+            if (!bodyOk) return false;
+            this.bytes.push(OP_WHILE_END);
+            return true;
+        }
+
+        // --- Motion ---
+        case StackOpcode.MOTION_X_SET:
+            return this.emitNumber(node.x) && (this.bytes.push(OP_MOTION_SET_X), true);
+        case StackOpcode.MOTION_Y_SET:
+            return this.emitNumber(node.y) && (this.bytes.push(OP_MOTION_SET_Y), true);
+        case StackOpcode.MOTION_XY_SET:
+            return this.emitNumber(node.x) && this.emitNumber(node.y) && (this.bytes.push(OP_MOTION_SET_XY), true);
+        case StackOpcode.MOTION_X_CHANGE:
+            return this.emitNumber(node.dx) && (this.bytes.push(OP_MOTION_CHANGE_X), true);
+        case StackOpcode.MOTION_Y_CHANGE:
+            return this.emitNumber(node.dy) && (this.bytes.push(OP_MOTION_CHANGE_Y), true);
+        case StackOpcode.MOTION_DIRECTION_SET:
+            return this.emitNumber(node.direction) && (this.bytes.push(OP_MOTION_SET_DIR), true);
+
+        // --- Pen (geometry + color/params) ---
+        case StackOpcode.PEN_DOWN:
+            this.bytes.push(OP_PEN_DOWN);
+            return true;
+        case StackOpcode.PEN_UP:
+            this.bytes.push(OP_PEN_UP);
+            return true;
+        case StackOpcode.PEN_CLEAR:
+            this.bytes.push(OP_PEN_CLEAR);
+            return true;
+        case StackOpcode.PEN_STAMP:
+            this.bytes.push(OP_PEN_STAMP);
+            return true;
+        case StackOpcode.PEN_SIZE_SET:
+            return this.emitNumber(node.size) && (this.bytes.push(OP_PEN_SET_SIZE), true);
+        case StackOpcode.PEN_SIZE_CHANGE:
+            return this.emitNumber(node.size) && (this.bytes.push(OP_PEN_CHANGE_SIZE), true);
+        case StackOpcode.PEN_COLOR_SET:
+            if (node.color && this.isGuaranteedNumeric(node.color)) {
+                return this.emitNumber(node.color) && (this.bytes.push(OP_PEN_SET_COLOR_NUM), true);
+            }
+            return this.fail();
+        case StackOpcode.PEN_COLOR_PARAM_SET:
+        case StackOpcode.PEN_COLOR_PARAM_CHANGE: {
+            if (!node.param || node.param.opcode !== InputOpcode.CONSTANT) return this.fail();
+            const pName = String(node.param.inputs.value || '').toLowerCase();
+            const pId = PEN_PARAMS.indexOf(pName);
+            if (pId < 0) return this.fail();
+            const opcode = op === StackOpcode.PEN_COLOR_PARAM_CHANGE ? OP_PEN_CHANGE_PARAM : OP_PEN_SET_PARAM;
+            return this.emitNumber(node.value) && (this.bytes.push(opcode, pId), true);
+        }
+
+        // --- Looks ---
+        case StackOpcode.LOOKS_SHOW:
+            this.bytes.push(OP_LOOKS_SHOW);
+            return true;
+        case StackOpcode.LOOKS_HIDE:
+            this.bytes.push(OP_LOOKS_HIDE);
+            return true;
+        case StackOpcode.LOOKS_SIZE_SET:
+            return this.emitNumber(node.size) && (this.bytes.push(OP_LOOKS_SET_SIZE), true);
+        case StackOpcode.LOOKS_SIZE_CHANGE:
+            return this.emitNumber(node.size) && (this.bytes.push(OP_LOOKS_CHANGE_SIZE), true);
+        case StackOpcode.LOOKS_COSTUME_NEXT:
+            this.bytes.push(OP_LOOKS_NEXT_COSTUME);
+            return true;
+        case StackOpcode.LOOKS_COSTUME_SET:
+            if (this.isGuaranteedNumeric(node.costume)) {
+                return this.emitNumber(node.costume) && (this.bytes.push(OP_LOOKS_COSTUME_NUM), true);
+            }
+            return this.emitString(node.costume) && (this.bytes.push(OP_LOOKS_COSTUME_STR), true);
+        case StackOpcode.LOOKS_EFFECT_CLEAR:
+            this.bytes.push(OP_LOOKS_CLEAR_EFFECTS);
+            return true;
+        case StackOpcode.LOOKS_EFFECT_SET:
+        case StackOpcode.LOOKS_EFFECT_CHANGE: {
+            const fxId = LOOKS_EFFECTS.indexOf(String(node.effect || '').toLowerCase());
+            if (fxId < 0) return this.fail();
+            const opcode = op === StackOpcode.LOOKS_EFFECT_CHANGE ? OP_LOOKS_CHANGE_EFFECT : OP_LOOKS_SET_EFFECT;
+            return this.emitNumber(node.value) && (this.bytes.push(opcode, fxId), true);
+        }
+
+        // --- Nested Procedure Calls (up to 8 numeric args!) ---
+        case StackOpcode.PROCEDURE_CALL: {
+            const args = Array.isArray(node.arguments) ? node.arguments : [];
+            if (args.length > 8 || !node.variant || this.vars.length + 8 > 255) {
+                return this.fail();
+            }
+            const procData = this.irProcedures && this.irProcedures[node.variant];
+            if (!procData || procData.yields) {
+                return this.fail();
+            }
+            for (let i = 0; i < args.length; i++) {
+                if (!this.emitNumber(args[i])) return false;
+            }
+            const callSlot = this.getChildProcSlot(node.variant);
+            if (this.failed) return false;
+            this.bytes.push(OP_CALL_PROC, callSlot, args.length);
+            return true;
+        }
+
+        case StackOpcode.CONTROL_STOP_SCRIPT:
+            this.bytes.push(OP_RETURN_VOID);
+            return true;
+
+        case StackOpcode.PROCEDURE_RETURN:
+            if (!this.hasReturn) return this.fail();
+            return this.emitNumber(node.value) && (this.bytes.push(OP_RETURN_F64), true);
+
+        default:
+            return this.fail();
+        }
+    }
+
+    finalize () {
+        if (this.failed) return null;
+        // Cost-model guards:
+        // 1. Require at least 1 loop so tiny non-loop helpers stay inlined in V8.
+        // 2. Never WASM-compile string-parsing loops (`strOpsInLoops > 0`): V8's native
+        //    inlined string ops beat WASM<->JS UTF-8 marshaling by 10-30x on parsers like
+        //    Open City's `unpack tokens` (74,470 calls).
+        if (this.loopCount === 0 || this.strOpsInLoops > 0) return null;
+        // Reject mixed numeric+string access on the same list within one WASM proc
+        // (e.g. `delete all` + `add string`) so WASM/JS list states never clash.
+        for (let i = 0; i < this.lists.length; i++) {
+            if (this.lists[i].hasStrings && this.lists[i].hasNumeric) {
+                return null;
+            }
+        }
+        this.bytes[0] = this.numParams;
+        this.bytes[1] = this.vars.length;
+        this.bytes[2] = this.lists.length;
+        this.bytes[3] = this.maxRepeatSlots;
+        this.bytes[4] = this.hasReturn ? 1 : 0;
+        this.bytes[5] = this.strVars.length;
+        return {
+            ir: new Uint8Array(this.bytes),
+            consts: new Float64Array(this.consts),
+            vars: this.vars,
+            strVars: this.strVars,
+            strConsts: this.strConsts,
+            keyConsts: this.keyConsts,
+            lists: this.lists,
+            childProcs: this.childProcs,
+            usesStrings: this.usesStrings
+        };
+    }
+}
+
+/**
+ * Attempts to JIT-compile a `scratch-vm` `IntermediateScript` procedure into a
+ * WebAssembly module using Rust `turborust_wasm`.
+ *
+ * Returns a factory wrapper `(jsFactory) => (thread) => fn` or `null` if ineligible.
+ */
+export const tryCompileProcedureToWasm = (script, irProcedures = null, targetName = null) => {
+    if (
+        !fastLists.isWasmReady() ||
+        !script ||
+        !script.isProcedure ||
+        script.yields ||
+        !script.stack ||
+        !Array.isArray(script.stack.blocks) ||
+        script.stack.blocks.length === 0
+    ) {
+        return null;
+    }
+
+    // O(1) pre-filter using Rust `buildTargetIrGraphFast` metadata when available
+    if (targetName && script.procedureCode && globalThis.__trIrGraphByTarget) {
+        const procMap = globalThis.__trIrGraphByTarget.get(targetName);
+        const meta = procMap && procMap.get(script.procedureCode);
+        if (meta && meta.loopCount === 0) {
+            return null;
+        }
+    }
+
+    const numParams = Array.isArray(script.arguments) ? script.arguments.length : 0;
+    if (numParams > 16) return null;
+
+    const hasReturn = Boolean(script.return);
+    const strVarKeys = scanStringVars(script.stack);
+    const encoder = new IrEncoder(numParams, hasReturn, strVarKeys);
+    encoder.irProcedures = irProcedures;
+
+    if (!encoder.emitStack(script.stack)) {
+        return null;
+    }
+
+    const encoded = encoder.finalize();
+    if (!encoded) return null;
+
+    const strPool = encoded.usesStrings ? getStringPool() : null;
+    if (encoded.usesStrings && !strPool) return null;
+
+    let wasmBytes;
+    try {
+        wasmBytes = compileIrToWasm(encoded.ir, encoded.consts);
+        fastLists.syncAllViewsAfterJit();
+    } catch (_) {
+        fastLists.syncAllViewsAfterJit();
+        return null;
+    }
+    if (!wasmBytes || wasmBytes.length < 8) return null;
+
+    let wasmModule;
+    try {
+        wasmModule = new WebAssembly.Module(wasmBytes);
+    } catch (_) {
+        return null;
+    }
+
+    const varDescs = encoded.vars;
+    const strVarDescs = encoded.strVars;
+    const strConstHandles = strPool
+        ? encoded.strConsts.map(s => strPool.intern(s))
+        : [];
+    if (strPool) {
+        fastLists.syncAllViewsAfterJit();
+    }
+    const keyConsts = encoded.keyConsts;
+    const listDescs = encoded.lists;
+    const childProcVariants = encoded.childProcs;
+    const nVars = varDescs.length;
+    const nStrVars = strVarDescs.length;
+    const nLists = listDescs.length;
+    const hasStringLists = listDescs.some(l => l.hasStrings);
+    const procLabel = script.procedureCode || script.procedureVariant || 'wasm_proc';
+    recordJitCompiled(procLabel);
+
+    return (jsFactory) => (thread) => {
+        const jsFn = jsFactory(thread);
+        const store = fastLists.getFastListStore();
+        const memory = fastLists.getWasmMemory();
+        if (!store || !memory) return jsFn;
+
+        const target = thread.target;
+        const runtime = target.runtime;
+        const stage = runtime.getTargetForStage();
+
+        const boundVars = new Array(nVars);
+        for (let i = 0; i < nVars; i++) {
+            const d = varDescs[i];
+            const owner = d.scope === 'stage' ? stage : target;
+            const v = owner.lookupVariableById(d.id);
+            if (!v) return jsFn;
+            boundVars[i] = v;
+        }
+
+        const boundStrVars = new Array(nStrVars);
+        for (let i = 0; i < nStrVars; i++) {
+            const d = strVarDescs[i];
+            const owner = d.scope === 'stage' ? stage : target;
+            const v = owner.lookupVariableById(d.id);
+            if (!v) return jsFn;
+            boundStrVars[i] = v;
+        }
+
+        const boundLists = new Array(nLists);
+        for (let i = 0; i < nLists; i++) {
+            const d = listDescs[i];
+            const owner = d.scope === 'stage' ? stage : target;
+            const l = owner.lookupVariableById(d.id);
+            if (!l) return jsFn;
+            boundLists[i] = l;
+        }
+
+        const getPen = () => runtime.ext_pen || null;
+        const getLooks = () => runtime.ext_scratch3_looks || null;
+        const getPenState = () => {
+            const pen = getPen();
+            return pen && typeof pen._getPenState === 'function' ? pen._getPenState(target) : null;
+        };
+
+        let cachedCallBuf = null;
+        let cachedCallPtr = 0;
+        let cachedCallView = null;
+        const getCallScratchView = () => {
+            const ptr = store.jit_vars_ptr();
+            if (memory.buffer !== cachedCallBuf || ptr !== cachedCallPtr || !cachedCallView) {
+                cachedCallBuf = memory.buffer;
+                cachedCallPtr = ptr;
+                cachedCallView = new Float64Array(cachedCallBuf, ptr, nVars + 8);
+            }
+            return cachedCallView;
+        };
+
+        const envImports = {
+            memory,
+            sin: scratchSin,
+            cos: scratchCos,
+            tan: scratchTan,
+            asin: scratchAsin,
+            acos: scratchAcos,
+            atan: scratchAtan,
+            ln: scratchLn,
+            log10: scratchLog10,
+            exp: scratchExp,
+            pow10: scratchPow10,
+            rand: scratchRand,
+            lpush: (slot, val) => {
+                const list = boundLists[slot];
+                const curLen = store.length_by_handle(list._trHandle);
+                store.grow_and_push_by_handle(list._trHandle, curLen, val);
+                store.write_jit_list_meta(slot, list._trHandle);
+            },
+            ldel: (slot, idx1) => {
+                const list = boundLists[slot];
+                const idx = Math.trunc(idx1) - 1;
+                if (idx >= 0) {
+                    store.delete_item_by_handle(list._trHandle, idx);
+                    store.write_jit_list_meta(slot, list._trHandle);
+                }
+            },
+            lins: (slot, idx1, val) => {
+                const list = boundLists[slot];
+                const idx = Math.trunc(idx1) - 1;
+                if (idx >= 0) {
+                    store.insert_item_by_handle(list._trHandle, idx, val);
+                    store.write_jit_list_meta(slot, list._trHandle);
+                }
+            },
+            ldelall: (slot) => {
+                const list = boundLists[slot];
+                store.clear_list_by_handle(list._trHandle);
+                store.write_jit_list_meta(slot, list._trHandle);
+            },
+            lidx: (slot, val) => {
+                const list = boundLists[slot];
+                const len = store.length_by_handle(list._trHandle);
+                const idx0 = store.index_of_synced_by_handle(list._trHandle, len, true, val);
+                return idx0 >= 0 ? idx0 + 1 : 0;
+            },
+            lcont: (slot, val) => {
+                const list = boundLists[slot];
+                const len = store.length_by_handle(list._trHandle);
+                return store.index_of_synced_by_handle(list._trHandle, len, true, val) >= 0 ? 1 : 0;
+            },
+            stuck: () => (
+                runtime.sequencer && runtime.sequencer.timer && runtime.sequencer.timer.timeElapsed() > 500
+                    ? 1 : 0
+            ),
+            getx: () => target.x,
+            gety: () => target.y,
+            getdir: () => target.direction,
+            setx: (x) => target.setXY(x, target.y),
+            sety: (y) => target.setXY(target.x, y),
+            setxy: (x, y) => target.setXY(x, y),
+            chgx: (dx) => target.setXY(target.x + dx, target.y),
+            chgy: (dy) => target.setXY(target.x, target.y + dy),
+            setdir: (d) => target.setDirection(d),
+            pdown: () => { const p = getPen(); if (p) p._penDown(target); },
+            pup: () => { const p = getPen(); if (p) p._penUp(target); },
+            pclear: () => { const p = getPen(); if (p) p.clear(); },
+            pstamp: () => { const p = getPen(); if (p) p._stamp(target); },
+            psize: (sz) => { const p = getPen(); if (p) p._setPenSizeTo(sz, target); },
+            callp: (slot, argc) => {
+                const fullView = getCallScratchView();
+                for (let i = 0; i < nVars; i++) {
+                    boundVars[i].value = fullView[i];
+                }
+                for (let i = 0; i < nLists; i++) {
+                    if (listDescs[i].hasNumeric) {
+                        fastLists.syncListFromWasmAfterJit(boundLists[i]);
+                    }
+                }
+                const variant = childProcVariants[slot];
+                const childFn = thread.procedures && thread.procedures[variant];
+                if (typeof childFn === 'function') {
+                    if (argc === 0) childFn();
+                    else if (argc === 1) childFn(fullView[nVars]);
+                    else if (argc === 2) childFn(fullView[nVars], fullView[nVars + 1]);
+                    else if (argc === 3) childFn(fullView[nVars], fullView[nVars + 1], fullView[nVars + 2]);
+                    else if (argc === 4) childFn(fullView[nVars], fullView[nVars + 1], fullView[nVars + 2], fullView[nVars + 3]);
+                    else {
+                        const callArgs = new Array(argc);
+                        for (let k = 0; k < argc; k++) callArgs[k] = fullView[nVars + k];
+                        childFn.apply(null, callArgs);
+                    }
+                }
+                const afterView = getCallScratchView();
+                for (let i = 0; i < nVars; i++) {
+                    afterView[i] = typeof boundVars[i].value === 'number' ? boundVars[i].value : (+boundVars[i].value || 0);
+                }
+                for (let i = 0; i < nLists; i++) {
+                    if (listDescs[i].hasNumeric && fastLists.syncListToWasmForJit(boundLists[i])) {
+                        store.write_jit_list_meta(i, boundLists[i]._trHandle);
+                    }
+                }
+            },
+            // --- v3 Looks ---
+            lshow: () => {
+                target.setVisible(true);
+                const looks = getLooks();
+                if (looks && looks._renderBubble) looks._renderBubble(target);
+            },
+            lhide: () => {
+                target.setVisible(false);
+                const looks = getLooks();
+                if (looks && looks._renderBubble) looks._renderBubble(target);
+            },
+            lsize: (sz) => target.setSize(sz),
+            lchgsize: (dsz) => target.setSize(target.size + dsz),
+            lgetsize: () => Math.round(target.size),
+            lcostnum: (num) => {
+                const looks = getLooks();
+                if (looks && looks._setCostume) looks._setCostume(target, num);
+                else target.setCostume(Math.round(num) - 1);
+            },
+            lcoststr: (handle) => {
+                const name = strPool ? strPool.get(handle) : '';
+                const looks = getLooks();
+                if (looks && looks._setCostume) looks._setCostume(target, name);
+            },
+            lnextcost: () => target.setCostume(target.currentCostume + 1),
+            lgetcost: () => target.currentCostume + 1,
+            lclrfx: () => target.clearEffects(),
+            lsetfx: (fxId, val) => {
+                const fxName = LOOKS_EFFECTS[fxId];
+                const looks = getLooks();
+                if (fxName && Object.prototype.hasOwnProperty.call(target.effects, fxName)) {
+                    const clamped = looks && looks.clampEffect ? looks.clampEffect(fxName, val) : val;
+                    target.setEffect(fxName, clamped);
+                }
+            },
+            lchgfx: (fxId, delta) => {
+                const fxName = LOOKS_EFFECTS[fxId];
+                const looks = getLooks();
+                if (fxName && Object.prototype.hasOwnProperty.call(target.effects, fxName)) {
+                    const next = target.effects[fxName] + delta;
+                    const clamped = looks && looks.clampEffect ? looks.clampEffect(fxName, next) : next;
+                    target.setEffect(fxName, clamped);
+                }
+            },
+            // --- v3 Sensing & Pen Color ---
+            smx: () => (runtime.ioDevices && runtime.ioDevices.mouse ? runtime.ioDevices.mouse.getScratchX() : 0),
+            smy: () => (runtime.ioDevices && runtime.ioDevices.mouse ? runtime.ioDevices.mouse.getScratchY() : 0),
+            smdown: () => (runtime.ioDevices && runtime.ioDevices.mouse && runtime.ioDevices.mouse.getIsDown() ? 1 : 0),
+            stimer: () => (runtime.ioDevices && runtime.ioDevices.clock ? runtime.ioDevices.clock.projectTimer() : 0),
+            sdays: scratchDaysSince2000,
+            skey: (keySlot) => (
+                runtime.ioDevices && runtime.ioDevices.keyboard &&
+                runtime.ioDevices.keyboard.getKeyIsDown(keyConsts[keySlot])
+                    ? 1 : 0
+            ),
+            pchgsize: (dsz) => { const p = getPen(); if (p) p._changePenSizeBy(dsz, target); },
+            pcolor: (c) => { const p = getPen(); if (p) p._setPenColorToColor(c, target); },
+            psetparam: (pId, val) => {
+                const p = getPen();
+                const ps = getPenState();
+                if (p && ps) p._setOrChangeColorParam(PEN_PARAMS[pId], val, ps, false);
+            },
+            pchgparam: (pId, val) => {
+                const p = getPen();
+                const ps = getPenState();
+                if (p && ps) p._setOrChangeColorParam(PEN_PARAMS[pId], val, ps, true);
+            },
+            // --- v3 Rust StringPool & Mixed List ---
+            sconst: (idx) => strConstHandles[idx] || 0,
+            sgetvar: (slot) => (strPool ? strPool.intern(String(boundStrVars[slot].value)) : 0),
+            ssetvar: (slot, h) => {
+                if (strPool) boundStrVars[slot].value = strPool.get(h);
+            },
+            sjoin: (a, b) => (strPool ? strPool.join(a, b) : 0),
+            sletter: (h, idx1) => (strPool ? strPool.letter_of(h, idx1) : 0),
+            slen: (h) => (strPool ? strPool.length_of(h) : 0),
+            seq: (a, b) => (strPool ? strPool.equals_ci(a, b) : 0),
+            scont: (hay, needle) => (strPool ? strPool.contains_ci(hay, needle) : 0),
+            n2s: (n) => (strPool ? strPool.from_f64(n) : 0),
+            s2n: (h) => (strPool ? strPool.to_f64(h) : 0),
+            lgetstr: (slot, idx1) => {
+                if (!strPool) return 0;
+                const list = boundLists[slot];
+                const v = fastLists.listGet(list, idx1);
+                if (typeof v === 'number') return strPool.from_f64(v);
+                return strPool.intern(String(v));
+            },
+            lpushstr: (slot, h) => {
+                if (!strPool) return;
+                const list = boundLists[slot];
+                fastLists.listAdd(list, strPool.get(h));
+            },
+            lsetstr: (slot, idx1, h) => {
+                if (!strPool) return;
+                const list = boundLists[slot];
+                fastLists.listReplace(list, idx1, strPool.get(h));
+            },
+            s2b: (h) => {
+                if (!strPool) return 0;
+                const s = strPool.get(h);
+                if (s === '' || s === '0') return 0;
+                return s.toLowerCase() === 'false' ? 0 : 1;
+            },
+            lcostname: () => {
+                if (!strPool) return 0;
+                const c = target.getCostumes()[target.currentCostume];
+                return c ? strPool.intern(String(c.name)) : 0;
+            },
+            skeystr: (h) => (
+                strPool && runtime.ioDevices && runtime.ioDevices.keyboard &&
+                runtime.ioDevices.keyboard.getKeyIsDown(strPool.get(h))
+                    ? 1 : 0
+            )
+        };
+
+        let runWasm;
+        try {
+            const inst = new WebAssembly.Instance(wasmModule, {env: envImports});
+            runWasm = inst.exports.run;
+        } catch (_) {
+            return jsFn;
+        }
+
+        const anyListMutated = listDescs.some(l => l.mutated && l.hasNumeric) || childProcVariants.length > 0;
+        let cachedBuf = null;
+        let cachedVarsView = null;
+        let cachedVarsPtr = 0;
+
+        const getVarsView = () => {
+            const ptr = store.jit_vars_ptr();
+            if (memory.buffer !== cachedBuf || ptr !== cachedVarsPtr || !cachedVarsView) {
+                cachedBuf = memory.buffer;
+                cachedVarsPtr = ptr;
+                cachedVarsView = nVars > 0 ? new Float64Array(cachedBuf, ptr, nVars) : null;
+            }
+            return cachedVarsView;
+        };
+
+        let jitDisabledForThread = false;
+
+        return function turborustWasmJitDispatch () {
+            if (jitDisabledForThread) {
+                return jsFn.apply(this, arguments);
+            }
+            for (let i = 0; i < numParams; i++) {
+                if (typeof arguments[i] !== 'number') {
+                    return jsFn.apply(this, arguments);
+                }
+            }
+            for (let i = 0; i < nVars; i++) {
+                if (typeof boundVars[i].value !== 'number') {
+                    return jsFn.apply(this, arguments);
+                }
+            }
+            const poolMark = (strPool && activePoolDepth === 0) ? strPool.mark() : 0;
+            if (strPool) activePoolDepth++;
+            try {
+                for (let i = 0; i < nLists; i++) {
+                    if (listDescs[i].hasNumeric) {
+                        if (!fastLists.syncListToWasmForJit(boundLists[i])) {
+                            return jsFn.apply(this, arguments);
+                        }
+                    }
+                }
+
+                const varsPtr = store.jit_vars_ptr();
+                const listsPtr = store.jit_lists_ptr();
+                if (nVars > 0) {
+                    const varsView = getVarsView();
+                    for (let i = 0; i < nVars; i++) {
+                        varsView[i] = boundVars[i].value;
+                    }
+                }
+                for (let i = 0; i < nLists; i++) {
+                    if (listDescs[i].hasNumeric) {
+                        store.write_jit_list_meta(i, boundLists[i]._trHandle);
+                    }
+                }
+
+                let ret;
+                if (numParams === 0) {
+                    ret = runWasm(varsPtr, listsPtr);
+                } else if (numParams === 1) {
+                    ret = runWasm(varsPtr, listsPtr, arguments[0]);
+                } else if (numParams === 2) {
+                    ret = runWasm(varsPtr, listsPtr, arguments[0], arguments[1]);
+                } else if (numParams === 3) {
+                    ret = runWasm(varsPtr, listsPtr, arguments[0], arguments[1], arguments[2]);
+                } else {
+                    const callArgs = new Array(2 + numParams);
+                    callArgs[0] = varsPtr;
+                    callArgs[1] = listsPtr;
+                    for (let i = 0; i < numParams; i++) {
+                        callArgs[i + 2] = arguments[i];
+                    }
+                    ret = runWasm.apply(null, callArgs);
+                }
+
+                if (anyListMutated || strPool) {
+                    fastLists.syncAllViewsAfterJit();
+                }
+                if (nVars > 0) {
+                    const varsViewOut = getVarsView();
+                    for (let i = 0; i < nVars; i++) {
+                        boundVars[i].value = varsViewOut[i];
+                    }
+                }
+                for (let i = 0; i < nLists; i++) {
+                    if (listDescs[i].mutated && listDescs[i].hasNumeric) {
+                        fastLists.syncListFromWasmAfterJit(boundLists[i]);
+                    }
+                }
+
+                return ret;
+            } catch (err) {
+                jitDisabledForThread = true;
+                recordJitError(procLabel, err);
+                return jsFn.apply(this, arguments);
+            } finally {
+                if (strPool) {
+                    activePoolDepth--;
+                    if (activePoolDepth === 0 && poolMark > 0) {
+                        strPool.reset_to_mark(poolMark);
+                    }
+                }
+            }
+        };
+    };
+};
+
+export default {
+    tryCompileProcedureToWasm
+};

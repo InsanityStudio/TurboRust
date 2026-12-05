@@ -1,5 +1,5 @@
 {
-  "name": "turbowarp-desktop",
+  "name": "turborust-desktop",
   "description": "Scratch mod with a compiler, dark mode, a bunch of addons, and more.",
   "version": "1.17.1",
   "license": "GPL-3.0",
@@ -14,7 +14,11 @@
     "webpack:watch": "webpack --watch",
     "webpack:prod": "cross-env NODE_ENV=production webpack",
     "electron:start": "electron src-main/entrypoint.js",
-    "electron:package:dir": "electron-builder --dir"
+    "electron:package:dir": "electron-builder --dir",
+    "native:build": "npm --prefix native run build",
+    "native:test": "node scripts/benchmark-native-sb3.mjs",
+    "wasm:build": "npm --prefix wasm run build",
+    "wasm:test": "node scripts/benchmark-wasm-lists.mjs"
   },
   "dependencies": {
     "semver": "^7.7.3"
@@ -61,8 +65,8 @@
   },
   "main": "./src-main/entrypoint.js",
   "build": {
-    "appId": "org.turbowarp.desktop",
-    "productName": "TurboWarp",
+    "appId": "org.turborust.desktop",
+    "productName": "TurboRust",
     "files": [
       "node_modules/**/*",
       "src-main/**/*",
@@ -71,7 +75,13 @@
       "dist-renderer-webpack/**/*",
       "dist-library-files/**/*",
       "dist-extensions/**/*",
-      "dist-docs/**/*"
+      "dist-docs/**/*",
+      "native/package.json",
+      "native/index.js",
+      "native/*.node"
+    ],
+    "asarUnpack": [
+      "native/*.node"
     ],
     "extraResources": [
       {
@@ -99,8 +109,8 @@
     },
     "appx": {
       "artifactName": "${productName}-MS-Store-${version}-${arch}.${ext}",
-      "applicationId": "TurboWarp",
-      "displayName": "TurboWarp",
+      "applicationId": "TurboRust",
+      "displayName": "TurboRust",
       "identityName": "45747ThomasWeber.TurboWarpDesktop",
       "publisher": "CN=18FA7D4F-01BF-49F2-BF56-782DCEA49C69",
       "publisherDisplayName": "Thomas Weber",
@@ -153,15 +163,15 @@
       "provisioningProfile": "build/development.provisionprofile"
     },
     "linux": {
-      "executableName": "turbowarp-desktop",
+      "executableName": "turborust-desktop",
       "artifactName": "${productName}-${os}-${arch}-${version}.${ext}",
       "icon": "./build/",
       "synopsis": "Mod of Scratch with a compiler and more features.",
-      "description": "TurboWarp is a Scratch mod with a compiler to run projects faster, dark mode for your eyes, a bunch of addons to improve the editor, and more.",
+      "description": "TurboRust is a Scratch mod with a compiler to run projects faster, dark mode for your eyes, a bunch of addons to improve the editor, and more.",
       "category": "Development",
       "desktop": {
         "entry": {
-          "StartupWMClass": "turbowarp-desktop",
+          "StartupWMClass": "turborust-desktop",
           "Keywords": "scratch;"
         }
       },

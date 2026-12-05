@@ -63,6 +63,17 @@ appendFeatureSwitch('disable-features', 'DeferRendererTasksAfterInput');
 // an Electron/Chromium bug (https://github.com/TurboWarp/desktop/issues/1446).
 appendFeatureSwitch('enable-features', 'SharedArrayBuffer');
 
+// TurboRust runtime performance flags: prevent renderer timer throttling and give V8
+// a larger young-generation nursery to eliminate minor GC pauses in hot Scratch loops.
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+const existingJsFlags = app.commandLine.getSwitchValue('js-flags');
+if (!existingJsFlags || !existingJsFlags.includes('max-semi-space-size')) {
+  app.commandLine.appendSwitch(
+    'js-flags',
+    existingJsFlags ? `${existingJsFlags} --max-semi-space-size=64` : '--max-semi-space-size=64'
+  );
+}
+
 if (!settings.hardwareAcceleration) {
   app.disableHardwareAcceleration();
 

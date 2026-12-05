@@ -20,6 +20,7 @@ import {
   setProjectError
 } from 'scratch-gui/src/reducers/tw';
 import {WrappedFileHandle} from './filesystem-api.js';
+import {loadSb3FastWithFallback} from './turborust-sb3.js';
 import {setStrings} from '../prompt/prompt.js';
 
 let mountedOnce = false;
@@ -132,9 +133,19 @@ const DesktopHOC = function (WrappedComponent) {
         }
 
         this.props.onHasInitialProject(true, this.props.loadingState);
-        const {name, type, data} = await EditorPreload.getFile(id);
-
-        await this.props.vm.loadProject(data);
+        const {name, type} = await loadSb3FastWithFallback(
+          this.props.vm,
+          id,
+          async () => {
+            const fileData = await EditorPreload.getFile(id);
+            await this.props.vm.loadProject(fileData.data);
+            return {
+              name: fileData.name,
+              type: fileData.type,
+              usedRust: false
+            };
+          }
+        );
         this.props.onLoadingCompleted();
         this.props.onLoadedProject(this.props.loadingState, true);
 

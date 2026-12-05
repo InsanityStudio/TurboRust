@@ -4,6 +4,8 @@ const nodeURL = require('url');
 const {app, protocol, net} = require('electron');
 const {getDist, getPlatform} = require('./platform');
 const packageJSON = require('../package.json');
+const assetStore = require('./asset-store');
+const nativeCore = require('./native-core');
 
 /**
  * @typedef Metadata
@@ -115,21 +117,34 @@ MIME_TYPES.set('.otf', 'font/otf');
 MIME_TYPES.set('.woff', 'font/woff');
 MIME_TYPES.set('.woff2', 'font/woff2');
 MIME_TYPES.set('.hex', 'application/octet-stream');
+MIME_TYPES.set('.wasm', 'application/wasm');
 MIME_TYPES.set('.zip', 'application/zip');
 MIME_TYPES.set('.xml', 'text/xml');
 MIME_TYPES.set('.md', 'text/markdown');
 
-protocol.registerSchemesAsPrivileged(Object.entries(FILE_SCHEMES).map(([scheme, metadata]) => ({
-  scheme,
-  privileges: {
-    standard: !!metadata.standard,
-    supportFetchAPI: !!metadata.supportFetch,
-    corsEnabled: !!metadata.cors,
-    secure: !!metadata.secure,
-    stream: !!metadata.stream,
-    codeCache: !!metadata.codeCache
+protocol.registerSchemesAsPrivileged([
+  ...Object.entries(FILE_SCHEMES).map(([scheme, metadata]) => ({
+    scheme,
+    privileges: {
+      standard: !!metadata.standard,
+      supportFetchAPI: !!metadata.supportFetch,
+      corsEnabled: !!metadata.cors,
+      secure: !!metadata.secure,
+      stream: !!metadata.stream,
+      codeCache: !!metadata.codeCache
+    }
+  })),
+  {
+    scheme: 'turborust-asset',
+    privileges: {
+      standard: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      secure: true,
+      stream: true
+    }
   }
-})));
+]);
 
 /**
  * Promisified zlib.brotliDecompress
@@ -404,7 +419,164 @@ const createLegacyFileProtocolHandler = (metadata) => {
   };
 };
 
+const createTurboRustAssetHandler = () => async (request) => {
+  const baseHeaders = {
+    'access-control-allow-origin': '*',
+    'access-control-expose-headers': 'x-tr-width, x-tr-height, x-tr-viewbox, x-tr-samplerate, x-tr-channels, x-tr-frames',
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store'
+  };
+  try {
+    const parsed = new URL(request.url);
+    const kind = parsed.hostname;
+    const parts = parsed.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    if (parts.length < 1) {
+      return new Response('Missing session', {status: 400, headers: baseHeaders});
+    }
+    const sessionId = parts[0];
+
+    if (kind === 'json') {
+      const session = assetStore.getSession(sessionId);
+      if (!session || !session.projectJson) {
+        return new Response('Project JSON not found', {status: 404, headers: baseHeaders});
+      }
+      return new Response(session.projectJson, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          'content-type': 'application/json; charset=utf-8'
+        }
+      });
+    }
+
+    if (parts.length < 2) {
+      return new Response('Missing asset key', {status: 400, headers: baseHeaders});
+    }
+    const key = parts.slice(1).join('/');
+    const entry = assetStore.getAsset(sessionId, key);
+    if (!entry) {
+      return new Response('Asset not found', {status: 404, headers: baseHeaders});
+    }
+
+    if (kind === 'raw') {
+      return new Response(entry.data, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          'content-type': 'application/octet-stream',
+          'x-tr-width': String(entry.width || 0),
+          'x-tr-height': String(entry.height || 0)
+        }
+      });
+    }
+
+    if (kind === 'thumb') {
+      const cachedThumb = assetStore.getThumb(sessionId, key);
+      if (cachedThumb) {
+        return new Response(cachedThumb, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            'content-type': 'image/png',
+            'cache-control': 'public, max-age=3600'
+          }
+        });
+      }
+      if (nativeCore.isThumbnailAvailable()) {
+        const fmt = parsed.searchParams.get('fmt') || entry.format || 'png';
+        const thumbPng = await nativeCore.generateThumbnailPngFast(entry.data, fmt, 96, 72);
+        if (thumbPng && thumbPng.byteLength > 0) {
+          assetStore.setThumb(sessionId, key, thumbPng);
+          return new Response(thumbPng, {
+            status: 200,
+            headers: {
+              ...baseHeaders,
+              'content-type': 'image/png',
+              'cache-control': 'public, max-age=3600'
+            }
+          });
+        }
+      }
+      const fallbackMime = MIME_TYPES.get(`.${entry.format}`) || 'application/octet-stream';
+      return new Response(entry.data, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          'content-type': fallbackMime
+        }
+      });
+    }
+
+    if (kind === 'rgba') {
+      if (!nativeCore.isCostumeDecodeAvailable()) {
+        return new Response('Native costume decode unavailable', {status: 503, headers: baseHeaders});
+      }
+      const fmt = parsed.searchParams.get('fmt') || entry.format || 'png';
+      const scaleParam = Number(parsed.searchParams.get('scale'));
+      const scale = Number.isFinite(scaleParam) && scaleParam > 0 ? scaleParam : 1;
+      const decodedList = await nativeCore.decodeCostumesFast([{
+        assetId: key,
+        format: fmt,
+        data: entry.data,
+        scale
+      }]);
+      const item = Array.isArray(decodedList) ? decodedList[0] : null;
+      if (!item || item.error || !item.rgba || !item.width || !item.height) {
+        return new Response(item && item.error ? item.error : 'Decode failed', {
+          status: 422,
+          headers: baseHeaders
+        });
+      }
+      const headers = {
+        ...baseHeaders,
+        'content-type': 'application/octet-stream',
+        'x-tr-width': String(item.width),
+        'x-tr-height': String(item.height)
+      };
+      if (item.hasViewBox) {
+        headers['x-tr-viewbox'] = `${item.viewBoxX},${item.viewBoxY},${item.viewBoxWidth},${item.viewBoxHeight}`;
+      }
+      return new Response(item.rgba, {status: 200, headers});
+    }
+
+    if (kind === 'pcm') {
+      if (!nativeCore.isSoundDecodeAvailable()) {
+        return new Response('Native sound decode unavailable', {status: 503, headers: baseHeaders});
+      }
+      const fmt = parsed.searchParams.get('fmt') || entry.format || 'mp3';
+      const decoded = await nativeCore.decodeSoundStreamFast({
+        assetId: key,
+        format: fmt,
+        data: entry.data
+      });
+      if (!decoded || decoded.error || !decoded.pcm || !decoded.frames) {
+        return new Response(decoded && decoded.error ? decoded.error : 'Sound decode failed', {
+          status: 422,
+          headers: baseHeaders
+        });
+      }
+      return new Response(decoded.pcm, {
+        status: 200,
+        headers: {
+          ...baseHeaders,
+          'content-type': 'application/octet-stream',
+          'x-tr-samplerate': String(decoded.sampleRate),
+          'x-tr-channels': String(decoded.channels),
+          'x-tr-frames': String(decoded.frames)
+        }
+      });
+    }
+
+    return new Response('Unknown asset endpoint', {status: 404, headers: baseHeaders});
+  } catch (error) {
+    return new Response(String(error), {status: 500, headers: baseHeaders});
+  }
+};
+
 app.whenReady().then(() => {
+  if (protocol.handle) {
+    protocol.handle('turborust-asset', createTurboRustAssetHandler());
+  }
   for (const [scheme, metadata] of Object.entries(FILE_SCHEMES)) {
     // Electron 22 (used by Windows 7/8/8.1 build) does not support protocol.handle() or new Response()
     if (protocol.handle) {

@@ -1,0 +1,21 @@
+{
+  "name": "turborust-core",
+  "version": "0.1.0",
+  "description": "Native Rust napi-rs addon for fast parallel .sb3 loading, saving, and project.json processing in TurboRust",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "napi": {
+    "name": "turborust-core",
+    "triples": {
+      "defaults": true
+    }
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.4"
+  },
+  "license": "GPL-3.0"
+}

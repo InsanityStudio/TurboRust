@@ -4,6 +4,13 @@ import GUI from './gui.jsx';
 
 import './media-device-chooser-impl.js';
 import '../prompt/prompt.js';
+import './turborust-wasm-lists.js';
+
+// Guard global `Blockly` before `Blocks` mounts so addons like `editor-stepping`
+// never throw `ReferenceError: Blockly is not defined` on early VM ticks.
+if (typeof window !== 'undefined' && typeof window.Blockly === 'undefined') {
+  window.Blockly = {getMainWorkspace: () => null};
+}
 
 const appTarget = document.getElementById('app');
 document.body.classList.add('tw-loaded');

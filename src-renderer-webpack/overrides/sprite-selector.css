@@ -1,0 +1,109 @@
+@import "scratch-gui/src/css/colors.css";
+@import "scratch-gui/src/css/units.css";
+@import "scratch-gui/src/css/z-index.css";
+
+.sprite-selector {
+    flex-grow: 1;
+    position: relative;
+    font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+    margin-right: calc($space / 2);
+    background-color: $ui-secondary;
+    border-top-right-radius: $space;
+    border-top-left-radius: $space;
+    border-color: $ui-black-transparent;
+    border-width: 1px;
+    border-style: solid;
+    border-bottom: 0;
+}
+
+.sprite-wrapper {
+    box-sizing: border-box;
+    width: calc((100% / $sprites-per-row ) - $space);
+    max-width: 6rem;
+    min-width: 4rem;
+    min-height: 4rem;
+    margin: calc($space / 2);
+    /* TurboRust: skip layout/paint for off-screen sprite tiles on 100+ sprite projects */
+    content-visibility: auto;
+    contain-intrinsic-size: 64px 76px;
+}
+
+.sprite {
+    height: 100%;
+}
+
+.scroll-wrapper {
+    height: calc(100% - $sprite-info-height);
+    overflow-y: auto;
+}
+
+.scroll-wrapper-dragging {
+    background-color: $drop-highlight;
+}
+
+.items-wrapper {
+    display: flex;
+    flex-wrap: wrap;
+    flex-direction: row;
+
+    padding-top: calc($space / 2);
+    padding-left: calc($space / 2);
+    padding-right: calc($space / 2);
+    padding-bottom: $space;
+
+    overflow: hidden;
+}
+
+.add-button {
+    position: absolute;
+    bottom: 0.75rem;
+}
+
+[dir="ltr"] .add-button {
+    right: 1rem;
+}
+
+[dir="rtl"] .add-button {
+    left: 1rem;
+}
+
+.raised {
+    background-color: $drop-highlight;
+    transition: all 0.25s ease;
+}
+
+.raised:hover {
+    background-color: $drop-highlight;
+    transform: scale(1.05);
+}
+
+.raised:hover {
+    animation-name: wiggle;
+    animation-duration: 500ms;
+    animation-iteration-count: 1;
+    animation-timing-function: ease-in-out;
+    background-color: $drop-highlight;
+}
+
+@keyframes wiggle {
+    0% {transform: rotate(3deg) scale(1.05);}
+    25% {transform: rotate(-3deg) scale(1.05);}
+    50% {transform: rotate(5deg) scale(1.05);}
+    75% {transform: rotate(-2deg) scale(1.05);}
+    100% {transform: rotate(0deg) scale(1.05);}
+}
+
+.receivedBlocks {
+    animation: glowing 250ms;
+}
+
+@keyframes glowing {
+    10% { box-shadow: 0 0 10px #7fff1e; }
+    90% { box-shadow: 0 0 10px #7fff1e; }
+    100% { box-shadow: none; }
+}
+
+.placeholder > .sprite {
+    background: black;
+    filter: opacity(15%) brightness(0%);
+}

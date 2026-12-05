@@ -21,6 +21,8 @@ const FileAccessWindow = require('./file-access-window.js');
 const ExtensionDocumentationWindow = require('./extension-documentation.js');
 const DocsWindow = require('./docs');
 const SecurityPromptWindow = require('./security-prompt');
+const nativeCore = require('../native-core');
+const assetStore = require('../asset-store');
 
 const TYPE_FILE = 'file';
 const TYPE_URL = 'url';
@@ -231,6 +233,19 @@ class EditorWindow extends ProjectRunningWindow {
     this.openedFiles = new Map();
     this.activeFileId = null;
 
+    /**
+     * Short-lived cache of raw asset Buffers extracted by `load-sb3-fast` so
+     * `decode-cached-costumes-fast` can decode them in Rust without copying
+     * tens of megabytes back from the renderer over IPC.
+     * @type {Map<string, Buffer>}
+     */
+    this.assetSession = assetStore.createSession();
+    this.loadedAssetBuffers = new Map();
+    this.window.on('closed', () => {
+      this.loadedAssetBuffers.clear();
+      assetStore.destroySession(this.assetSession.id);
+    });
+
     if (initialFile !== null) {
       this.activeFileId = generateFileId();
       this.openedFiles.set(this.activeFileId, initialFile);
@@ -306,6 +321,292 @@ class EditorWindow extends ProjectRunningWindow {
 
     this.ipc.on('is-initially-fullscreen', (e) => {
       e.returnValue = isInitiallyFullscreen;
+    });
+
+    this.ipc.on('is-native-core-available', (e) => {
+      e.returnValue = nativeCore.isAvailable();
+    });
+
+    this.ipc.handle('load-sb3-fast', async (event, id) => {
+      if (!nativeCore.isAvailable()) {
+        return null;
+      }
+      const file = getFileById(id);
+      if (file.type !== TYPE_FILE || !file.path.toLowerCase().endsWith('.sb3')) {
+        return null;
+      }
+      try {
+        const extracted = await nativeCore.loadSb3Fast(file.path);
+        const MAX_INLINE_SB3_IPC_BYTES = 64 * 1024 * 1024;
+        const jsonBytes = typeof extracted.projectJson === 'string'
+          ? Buffer.byteLength(extracted.projectJson, 'utf8')
+          : 0;
+        let totalIpcBytes = jsonBytes;
+        for (let i = 0; i < extracted.assets.length; i++) {
+          totalIpcBytes += extracted.assets[i].data ? extracted.assets[i].data.byteLength : 0;
+        }
+
+        // Populate zero-copy `turborust-asset://` protocol store (handles arbitrarily large projects!)
+        assetStore.populateSession(this.assetSession.id, extracted.projectJson, extracted.assets);
+        this.loadedAssetBuffers.clear();
+        for (let i = 0; i < extracted.assets.length; i++) {
+          const asset = extracted.assets[i];
+          if (asset.md5) {
+            this.loadedAssetBuffers.set(asset.md5, asset.data);
+          }
+          const baseName = asset.filename.split('/').pop();
+          const dotIdx = baseName.lastIndexOf('.');
+          if (dotIdx > 0) {
+            const nameId = baseName.slice(0, dotIdx);
+            if (!this.loadedAssetBuffers.has(nameId)) {
+              this.loadedAssetBuffers.set(nameId, asset.data);
+            }
+          }
+        }
+
+        // Build Rust parallel IR graph metadata (warp flags, loop/block counts, pen/motion hints)
+        let irGraph = null;
+        if (typeof extracted.projectJson === 'string' && typeof nativeCore.buildTargetIrGraphFast === 'function') {
+          try {
+            irGraph = nativeCore.buildTargetIrGraphFast(extracted.projectJson);
+          } catch (_) {
+            irGraph = null;
+          }
+        }
+
+        if (totalIpcBytes > MAX_INLINE_SB3_IPC_BYTES) {
+          // Mega-project (>64 MiB): stream project.json + raw assets over `turborust-asset://`
+          // with zero Electron Mojo IPC payload limit!
+          const metaAssets = extracted.assets.map((asset) => ({
+            filename: asset.filename,
+            md5: asset.md5,
+            byteLength: asset.data ? asset.data.byteLength : 0,
+            width: asset.width || 0,
+            height: asset.height || 0
+          }));
+          return {
+            name: path.basename(file.path),
+            type: file.type,
+            sessionId: this.assetSession.id,
+            streamed: true,
+            projectJson: null,
+            irGraph,
+            assets: metaAssets
+          };
+        }
+
+        const responseAssets = extracted.assets.map((asset) => ({
+          filename: asset.filename,
+          data: new Uint8Array(asset.data.buffer, asset.data.byteOffset, asset.data.byteLength),
+          md5: asset.md5,
+          width: asset.width || 0,
+          height: asset.height || 0
+        }));
+        return {
+          name: path.basename(file.path),
+          type: file.type,
+          sessionId: this.assetSession.id,
+          streamed: false,
+          projectJson: extracted.projectJson,
+          irGraph,
+          assets: responseAssets
+        };
+      } catch (err) {
+        this.loadedAssetBuffers.clear();
+        assetStore.clearSession(this.assetSession.id);
+        console.warn('TurboRust load-sb3-fast failed, falling back to JS loader:', err);
+        return null;
+      }
+    });
+
+    this.ipc.handle('save-sb3-fast', async (event, id, projectJson, assets) => {
+      if (!nativeCore.isAvailable()) {
+        throw new Error('turborust-core native module is not available');
+      }
+      const file = getFileById(id);
+      if (file.type !== TYPE_FILE) {
+        throw new Error('Not a file');
+      }
+      const result = await nativeCore.saveSb3Fast(file.path, projectJson, assets);
+      return {
+        ok: true,
+        ...result
+      };
+    });
+
+    const MAX_IPC_RESPONSE_BYTES = 48 * 1024 * 1024;
+    const formatDecodedResults = (decoded) => {
+      let totalBytes = 0;
+      return decoded.map((item) => {
+        const len = item.rgba ? item.rgba.byteLength : 0;
+        if (!item.error && len > 0 && totalBytes + len <= MAX_IPC_RESPONSE_BYTES) {
+          totalBytes += len;
+          return {
+            assetId: item.assetId,
+            width: item.width,
+            height: item.height,
+            rgba: new Uint8Array(item.rgba.buffer, item.rgba.byteOffset, item.rgba.byteLength),
+            hasViewBox: !!item.hasViewBox,
+            viewBoxX: item.viewBoxX || 0,
+            viewBoxY: item.viewBoxY || 0,
+            viewBoxWidth: item.viewBoxWidth || 0,
+            viewBoxHeight: item.viewBoxHeight || 0,
+            error: null
+          };
+        }
+        return {
+          assetId: item.assetId,
+          width: 0,
+          height: 0,
+          rgba: new Uint8Array(0),
+          hasViewBox: false,
+          viewBoxX: 0,
+          viewBoxY: 0,
+          viewBoxWidth: 0,
+          viewBoxHeight: 0,
+          error: item.error || 'Batch exceeded safe IPC byte cap'
+        };
+      });
+    };
+
+    this.ipc.handle('decode-costumes-fast', async (event, assets) => {
+      if (!nativeCore.isCostumeDecodeAvailable() || !Array.isArray(assets)) {
+        return null;
+      }
+      try {
+        const decoded = await nativeCore.decodeCostumesFast(assets);
+        return formatDecodedResults(decoded);
+      } catch (err) {
+        console.warn('TurboRust decode-costumes-fast failed, falling back to browser decoding:', err);
+        return null;
+      }
+    });
+
+    this.ipc.handle('decode-cached-costumes-fast', async (event, requests) => {
+      if (!nativeCore.isCostumeDecodeAvailable() || !Array.isArray(requests)) {
+        return null;
+      }
+      try {
+        const assets = [];
+        for (let i = 0; i < requests.length; i++) {
+          const req = requests[i];
+          const cachedBuf = req && req.cacheKey ? this.loadedAssetBuffers.get(req.cacheKey) : null;
+          if (cachedBuf) {
+            assets.push({
+              assetId: req.assetId,
+              format: req.format,
+              data: cachedBuf,
+              scale: req.scale
+            });
+          } else if (req && req.data) {
+            assets.push({
+              assetId: req.assetId,
+              format: req.format,
+              data: req.data,
+              scale: req.scale
+            });
+          }
+        }
+        if (assets.length === 0) {
+          return [];
+        }
+        const decoded = await nativeCore.decodeCostumesFast(assets);
+        return formatDecodedResults(decoded);
+      } catch (err) {
+        console.warn('TurboRust decode-cached-costumes-fast failed, falling back to browser decoding:', err);
+        return null;
+      }
+    });
+
+    this.ipc.handle('build-blocks-xml-fast', (event, blocksJson, scripts, commentsJson) => {
+      if (!nativeCore.isXmlBuilderAvailable()) {
+        return null;
+      }
+      try {
+        return nativeCore.buildBlocksXmlFast(blocksJson, scripts, commentsJson);
+      } catch (err) {
+        console.warn('TurboRust build-blocks-xml-fast failed, falling back to JS:', err);
+        return null;
+      }
+    });
+
+    this.ipc.handle('clear-cached-assets', () => {
+      // Clear the short-lived IPC dedupe map; keep `assetSession` alive until next project load
+      // or window close so lazy BitmapSkins can hydrate on-demand over `turborust-asset://`.
+      this.loadedAssetBuffers.clear();
+    });
+
+    const formatDecodedSoundResults = (decoded) => {
+      let totalBytes = 0;
+      return decoded.map((item) => {
+        const len = item.pcm ? item.pcm.byteLength : 0;
+        if (!item.error && len > 0 && totalBytes + len <= MAX_IPC_RESPONSE_BYTES) {
+          totalBytes += len;
+          return {
+            assetId: item.assetId,
+            sampleRate: item.sampleRate || 0,
+            channels: item.channels || 0,
+            frames: item.frames || 0,
+            pcm: new Uint8Array(item.pcm.buffer, item.pcm.byteOffset, item.pcm.byteLength),
+            error: null
+          };
+        }
+        return {
+          assetId: item.assetId,
+          sampleRate: 0,
+          channels: 0,
+          frames: 0,
+          pcm: new Uint8Array(0),
+          error: item.error || 'Sound batch exceeded safe IPC byte cap'
+        };
+      });
+    };
+
+    this.ipc.handle('decode-sounds-fast', async (event, assets) => {
+      if (!nativeCore.isSoundDecodeAvailable() || !Array.isArray(assets)) {
+        return null;
+      }
+      try {
+        const decoded = await nativeCore.decodeSoundsFast(assets);
+        return formatDecodedSoundResults(decoded);
+      } catch (err) {
+        console.warn('TurboRust decode-sounds-fast failed, falling back to Web Audio:', err);
+        return null;
+      }
+    });
+
+    this.ipc.handle('decode-cached-sounds-fast', async (event, requests) => {
+      if (!nativeCore.isSoundDecodeAvailable() || !Array.isArray(requests)) {
+        return null;
+      }
+      try {
+        const assets = [];
+        for (let i = 0; i < requests.length; i++) {
+          const req = requests[i];
+          const cachedBuf = req && req.cacheKey ? this.loadedAssetBuffers.get(req.cacheKey) : null;
+          if (cachedBuf) {
+            assets.push({
+              assetId: req.assetId,
+              format: req.format,
+              data: cachedBuf
+            });
+          } else if (req && req.data) {
+            assets.push({
+              assetId: req.assetId,
+              format: req.format,
+              data: req.data
+            });
+          }
+        }
+        if (assets.length === 0) {
+          return [];
+        }
+        const decoded = await nativeCore.decodeSoundsFast(assets);
+        return formatDecodedSoundResults(decoded);
+      } catch (err) {
+        console.warn('TurboRust decode-cached-sounds-fast failed, falling back to Web Audio:', err);
+        return null;
+      }
     });
 
     this.ipc.handle('get-initial-file', () => {

@@ -1,6 +1,6 @@
-const PLATFORM_NAME = 'TurboWarp';
-const APP_NAME = 'TurboWarp Desktop';
-const PACKAGER_NAME = 'TurboWarp Packager';
+const PLATFORM_NAME = 'TurboRust';
+const APP_NAME = 'TurboRust';
+const PACKAGER_NAME = 'TurboRust Packager';
 
 module.exports = {
   PLATFORM_NAME,

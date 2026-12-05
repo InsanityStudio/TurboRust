@@ -1,0 +1,12 @@
+{
+  "name": "turborust-wasm",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rust WebAssembly list and math accelerator for TurboRust",
+  "scripts": {
+    "build": "wasm-pack build --target web --release --out-dir pkg && node scripts/patch-webpack-compat.mjs"
+  },
+  "devDependencies": {
+    "wasm-pack": "^0.13.1"
+  }
+}
