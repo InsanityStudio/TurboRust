@@ -7,7 +7,7 @@
  * - Zero-overhead `f64.load` / `f64.store` list access shared with `FastListStore`
  * - Guarded `repeat` & `while`/`repeat until` loops (4,096-iter warp timer check)
  * - Direct Motion, Pen (geometry + color/params), Looks, and Sensing host calls
- * - Up to 8-argument nested procedure-to-procedure calls (`OP_CALL_PROC`)
+ * - Up to 32-argument nested procedure-to-procedure calls (`OP_CALL_PROC`) + leaf helper inlining
  * - Rust WASM `StringPool` for `join`, `letter of`, `length`, case-insensitive `=`,
  *   `contains`, string variables, mixed string lists, and costume-by-name switching
  * - Compile-time Rust WASM constant folding (`fold_numeric_op`)
@@ -19,7 +19,7 @@ import {
     StringPool
 } from '../../../wasm/pkg/turborust_wasm.js';
 import fastLists from './turborust-wasm-lists.js';
-import {recordJitCompiled, recordJitError} from './turborust-diagnostics.js';
+import {recordDiag, recordJitCompiled, recordJitError} from './turborust-diagnostics.js';
 
 const {StackOpcode, InputOpcode, InputType} = require('scratch-vm/src/compiler/enums.js');
 
@@ -414,6 +414,8 @@ class IrEncoder {
         this.blockCount = 0;
         this.usesStrings = false;
         this.failed = false;
+        this.inlineArgStack = [];
+        this.inlineVariantSet = new Set();
     }
 
     fail () {
@@ -708,6 +710,12 @@ class IrEncoder {
             return this.emitNumber(node.target);
 
         case InputOpcode.PROCEDURE_ARGUMENT:
+            if (this.inlineArgStack.length > 0) {
+                const topMap = this.inlineArgStack[this.inlineArgStack.length - 1];
+                if (node.index < 0 || node.index >= topMap.length) return this.fail();
+                this.bytes.push(OP_GET_VAR, topMap[node.index]);
+                return true;
+            }
             if (node.index < 0 || node.index >= this.numParams) return this.fail();
             this.bytes.push(OP_GET_PARAM, node.index);
             return true;
@@ -1037,6 +1045,35 @@ class IrEncoder {
             return true;
         }
 
+        case StackOpcode.CONTROL_FOR: {
+            if (this.repeatSlots >= 64 || !node.variable || this.strVarKeys.has(varKey(node.variable))) {
+                return this.fail();
+            }
+            const varSlot = this.getVarSlot(node.variable);
+            if (this.failed) return false;
+            this.loopCount++;
+            const repSlot = this.repeatSlots++;
+            if (this.repeatSlots > this.maxRepeatSlots) {
+                this.maxRepeatSlots = this.repeatSlots;
+            }
+            // var = 0
+            const c0 = this.addConst(0);
+            const c1 = this.addConst(1);
+            if (this.failed) return false;
+            this.bytes.push(OP_CONST, c0 & 0xFF, (c0 >> 8) & 0xFF, OP_SET_VAR, varSlot);
+            // repeat (count) { var = var + 1; do }
+            if (!this.emitNumber(node.count)) return false;
+            this.bytes.push(OP_REPEAT_BEGIN, repSlot);
+            this.bytes.push(OP_GET_VAR, varSlot, OP_CONST, c1 & 0xFF, (c1 >> 8) & 0xFF, OP_ADD, OP_SET_VAR, varSlot);
+            this.loopDepth++;
+            const ok = this.emitStack(node.do);
+            this.loopDepth--;
+            if (!ok) return false;
+            this.bytes.push(OP_REPEAT_END, repSlot);
+            this.repeatSlots--;
+            return true;
+        }
+
         case StackOpcode.CONTROL_WHILE: {
             this.loopCount++;
             this.bytes.push(OP_WHILE_BEGIN);
@@ -1089,6 +1126,16 @@ class IrEncoder {
             if (node.color && this.isGuaranteedNumeric(node.color)) {
                 return this.emitNumber(node.color) && (this.bytes.push(OP_PEN_SET_COLOR_NUM), true);
             }
+            if (node.color && node.color.opcode === InputOpcode.CONSTANT && typeof node.color.inputs.value === 'string') {
+                const hex = node.color.inputs.value.trim();
+                if (/^#[0-9a-fA-F]{6}$/.test(hex)) {
+                    const rgb = parseInt(hex.slice(1), 16);
+                    const cIdx = this.addConst(rgb);
+                    if (this.failed) return false;
+                    this.bytes.push(OP_CONST, cIdx & 0xFF, (cIdx >> 8) & 0xFF, OP_PEN_SET_COLOR_NUM);
+                    return true;
+                }
+            }
             return this.fail();
         case StackOpcode.PEN_COLOR_PARAM_SET:
         case StackOpcode.PEN_COLOR_PARAM_CHANGE: {
@@ -1130,14 +1177,70 @@ class IrEncoder {
             return this.emitNumber(node.value) && (this.bytes.push(opcode, fxId), true);
         }
 
-        // --- Nested Procedure Calls (up to 8 numeric args!) ---
+        // --- Nested Procedure Calls (inline small non-recursive helpers, or call up to 32 numeric args!) ---
         case StackOpcode.PROCEDURE_CALL: {
             const args = Array.isArray(node.arguments) ? node.arguments : [];
-            if (args.length > 8 || !node.variant || this.vars.length + 8 > 255) {
+            if (args.length > 32 || !node.variant) {
                 return this.fail();
             }
             const procData = this.irProcedures && this.irProcedures[node.variant];
             if (!procData || procData.yields) {
+                return this.fail();
+            }
+
+            // Try inlining small non-recursive, void, no-early-stop helper procedures directly into WASM IR!
+            const canInline = (
+                this.inlineArgStack.length < 2 &&
+                !this.inlineVariantSet.has(node.variant) &&
+                !procData.return &&
+                args.length <= 16 &&
+                procData.stack &&
+                Array.isArray(procData.stack.blocks) &&
+                procData.stack.blocks.length <= 18 &&
+                this.vars.length + args.length + 16 < 240 &&
+                !procData.stack.blocks.some(b => b && b.opcode === StackOpcode.CONTROL_STOP_SCRIPT)
+            );
+            if (canInline) {
+                const savedBytesLen = this.bytes.length;
+                const savedVarsLen = this.vars.length;
+                const savedBlockCount = this.blockCount;
+                const depth = this.inlineArgStack.length;
+                const argVarSlots = [];
+                let inlineOk = true;
+                for (let i = 0; i < args.length; i++) {
+                    if (!this.emitNumber(args[i])) {
+                        inlineOk = false;
+                        break;
+                    }
+                    const slot = this.getVarSlot({scope: '__tr_inline', id: `d${depth}_a${i}`, name: `inline_${depth}_${i}`});
+                    if (this.failed) {
+                        inlineOk = false;
+                        break;
+                    }
+                    this.bytes.push(OP_SET_VAR, slot);
+                    argVarSlots.push(slot);
+                }
+                if (inlineOk) {
+                    this.inlineVariantSet.add(node.variant);
+                    this.inlineArgStack.push(argVarSlots);
+                    inlineOk = this.emitStack(procData.stack);
+                    this.inlineArgStack.pop();
+                    this.inlineVariantSet.delete(node.variant);
+                }
+                if (inlineOk && !this.failed) {
+                    return true;
+                }
+                // Rollback inline attempt and fall back to OP_CALL_PROC
+                this.failed = false;
+                this.bytes.length = savedBytesLen;
+                this.blockCount = savedBlockCount;
+                while (this.vars.length > savedVarsLen) {
+                    const removed = this.vars.pop();
+                    this.varMap.delete(`${removed.scope}:${removed.id}`);
+                }
+            }
+
+            if (this.vars.length + args.length > 255) {
                 return this.fail();
             }
             for (let i = 0; i < args.length; i++) {
@@ -1226,12 +1329,15 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     }
 
     const numParams = Array.isArray(script.arguments) ? script.arguments.length : 0;
-    if (numParams > 16) return null;
+    if (numParams > 32) return null;
 
     const hasReturn = Boolean(script.return);
     const strVarKeys = scanStringVars(script.stack);
     const encoder = new IrEncoder(numParams, hasReturn, strVarKeys);
     encoder.irProcedures = irProcedures;
+    if (script.procedureVariant) {
+        encoder.inlineVariantSet.add(script.procedureVariant);
+    }
 
     if (!encoder.emitStack(script.stack)) {
         return null;
@@ -1291,6 +1397,10 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         const boundVars = new Array(nVars);
         for (let i = 0; i < nVars; i++) {
             const d = varDescs[i];
+            if (d.scope === '__tr_inline') {
+                boundVars[i] = {value: 0};
+                continue;
+            }
             const owner = d.scope === 'stage' ? stage : target;
             const v = owner.lookupVariableById(d.id);
             if (!v) return jsFn;
@@ -1330,7 +1440,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             if (memory.buffer !== cachedCallBuf || ptr !== cachedCallPtr || !cachedCallView) {
                 cachedCallBuf = memory.buffer;
                 cachedCallPtr = ptr;
-                cachedCallView = new Float64Array(cachedCallBuf, ptr, nVars + 8);
+                cachedCallView = new Float64Array(cachedCallBuf, ptr, nVars + 32);
             }
             return cachedCallView;
         };
@@ -1668,6 +1778,107 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     };
 };
 
+let _CachedThreadCtor = null;
+const getThreadCtor = () => {
+    if (_CachedThreadCtor) return _CachedThreadCtor;
+    try {
+        _CachedThreadCtor = require('scratch-vm/src/engine/thread');
+    } catch (_) {
+        _CachedThreadCtor = null;
+    }
+    return _CachedThreadCtor;
+};
+
+/**
+ * Schedules low-priority idle background pre-compilation of event scripts after
+ * PROJECT_LOADED so heavy projects (e.g. 36,464-block 3D Multiplayer Minecraft)
+ * start instantly on Green Flag with zero mid-game compile stutters.
+ */
+export const scheduleIdlePrecompile = (vm) => {
+    if (!vm || !vm.runtime || !vm.runtime.compilerOptions || !vm.runtime.compilerOptions.enabled) return;
+    if (vm._trPrecompileTimer) {
+        clearTimeout(vm._trPrecompileTimer);
+        vm._trPrecompileTimer = 0;
+    }
+    const gen = (vm._trPrecompileGen || 0) + 1;
+    vm._trPrecompileGen = gen;
+
+    // Wait 350ms so initial UI/Code Editor paint settles first, then pre-compile in tiny 8ms idle slices
+    vm._trPrecompileTimer = setTimeout(() => {
+        vm._trPrecompileTimer = 0;
+        if (vm._trPrecompileGen !== gen || !vm.runtime || !Array.isArray(vm.runtime.targets)) return;
+        const ThreadCtor = getThreadCtor();
+        if (!ThreadCtor) return;
+
+        const highPriority = [];
+        const lowPriority = [];
+        const targets = vm.runtime.targets;
+        for (let i = 0; i < targets.length; i++) {
+            const t = targets[i];
+            if (!t || !t.isOriginal || !t.blocks || !t.blocks._scripts) continue;
+            const scripts = t.blocks._scripts;
+            for (let j = 0; j < scripts.length; j++) {
+                const topId = scripts[j];
+                const blk = t.blocks.getBlock(topId);
+                if (!blk) continue;
+                const op = blk.opcode;
+                if (
+                    op === 'event_whenflagclicked' ||
+                    op === 'event_whenbroadcastreceived' ||
+                    op === 'control_start_as_clone'
+                ) {
+                    highPriority.push({target: t, topId});
+                } else if (typeof vm.runtime.getIsHat === 'function' && vm.runtime.getIsHat(op)) {
+                    lowPriority.push({target: t, topId});
+                }
+            }
+        }
+        const queue = highPriority.concat(lowPriority);
+        if (queue.length === 0) return;
+
+        let idx = 0;
+        let compiledCount = 0;
+        const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const step = () => {
+            if (vm._trPrecompileGen !== gen || !vm.runtime) return;
+            const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            while (idx < queue.length) {
+                const item = queue[idx++];
+                try {
+                    const blocks = item.target && item.target.blocks;
+                    if (blocks && typeof blocks.getCachedCompileResult === 'function' && !blocks.getCachedCompileResult(item.topId)) {
+                        const thread = new ThreadCtor(item.topId);
+                        thread.target = item.target;
+                        thread.blockContainer = blocks;
+                        thread.tryCompile();
+                        compiledCount++;
+                    }
+                } catch (_) {
+                    // Ignore non-compilable floating scripts
+                }
+                const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start;
+                if (elapsed >= 8) break;
+            }
+            if (idx < queue.length) {
+                if (typeof requestIdleCallback === 'function') {
+                    requestIdleCallback(step, {timeout: 120});
+                } else {
+                    setTimeout(step, 24);
+                }
+            } else if (compiledCount > 0) {
+                const totalMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+                recordDiag('info', 'WASM-JIT', `Background pre-compiled ${compiledCount} hat scripts in ${totalMs}ms (idle slices)`);
+            }
+        };
+        if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(step, {timeout: 120});
+        } else {
+            setTimeout(step, 24);
+        }
+    }, 350);
+};
+
 export default {
-    tryCompileProcedureToWasm
+    tryCompileProcedureToWasm,
+    scheduleIdlePrecompile
 };

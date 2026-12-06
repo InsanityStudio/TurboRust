@@ -832,8 +832,8 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
                 let call_slot = ir[pc] as i32;
                 let argc = ir[pc + 1] as usize;
                 pc += 2;
-                if argc > 8 {
-                    return Err("OP_CALL_PROC supports up to 8 args".to_string());
+                if argc > 32 {
+                    return Err("OP_CALL_PROC supports up to 32 args".to_string());
                 }
                 // Spill args into scratchpad at vars_ptr + (num_vars + k)*8 (safe up to 256 f64s!)
                 for k in (0..argc).rev() {

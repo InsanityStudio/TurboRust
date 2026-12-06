@@ -348,7 +348,7 @@ impl FastListStore {
             id_to_handle: FastHashMap::default(),
             slots: Vec::with_capacity(64),
             free_slots: Vec::new(),
-            jit_vars: vec![0.0f64; 256],
+            jit_vars: vec![0.0f64; 512],
             jit_lists: vec![0i32; 128],
         }
     }

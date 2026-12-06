@@ -213,6 +213,14 @@ export const attachVmDiagnostics = (vm) => {
     vm.runtime.on('PROJECT_LOADED', () => {
         resetProjectDiagCounters();
         recordDiag('info', 'Loader', `Project loaded (${vm.runtime.targets.length} targets)`);
+        try {
+            const jitMod = require('./turborust-wasm-jit.js');
+            if (jitMod && typeof jitMod.scheduleIdlePrecompile === 'function') {
+                jitMod.scheduleIdlePrecompile(vm);
+            }
+        } catch (_) {
+            // Non-fatal if WASM JIT module unavailable
+        }
     });
 
     vm.runtime.on('COMPILE_ERROR', (target, err) => {
