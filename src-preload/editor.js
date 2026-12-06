@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld('EditorPreload', {
   isInitiallyFullscreen: () => ipcRenderer.sendSync('is-initially-fullscreen'),
   getInitialFile: () => ipcRenderer.invoke('get-initial-file'),
   getFile: (id) => ipcRenderer.invoke('get-file', id),
+  loadScratchProject: (projectId) => ipcRenderer.invoke('load-scratch-project', projectId),
   isNativeCoreAvailable: () => ipcRenderer.sendSync('is-native-core-available'),
   loadSb3Fast: (id) => ipcRenderer.invoke('load-sb3-fast', id),
   saveSb3Fast: (id, projectJson, assets) => ipcRenderer.invoke('save-sb3-fast', id, projectJson, assets),

@@ -34,7 +34,14 @@ import CloudVariablesToggler from 'scratch-gui/src/containers/tw-cloud-toggler.j
 import TWSaveStatus from 'scratch-gui/src/components/menu-bar/tw-save-status.jsx';
 import TWNews from 'scratch-gui/src/components/menu-bar/tw-news.jsx';
 
-import {openTipsLibrary, openSettingsModal, openRestorePointModal} from 'scratch-gui/src/reducers/modals';
+import {
+    openTipsLibrary,
+    openSettingsModal,
+    openRestorePointModal,
+    openLoadingProject,
+    closeLoadingProject,
+    openInvalidProjectModal
+} from 'scratch-gui/src/reducers/modals';
 import {setPlayer} from 'scratch-gui/src/reducers/mode';
 import {
     isTimeTravel220022BC,
@@ -45,14 +52,18 @@ import {
     setTimeTravel
 } from 'scratch-gui/src/reducers/time-travel';
 import {
+    LoadingStates,
     autoUpdateProject,
     getIsUpdating,
     getIsShowingProject,
     manualUpdateProject,
+    onLoadedProject,
     requestNewProject,
+    requestProjectUpload,
     remixProject,
     saveProjectAsCopy
 } from 'scratch-gui/src/reducers/project-state';
+import {setProjectTitle} from 'scratch-gui/src/reducers/project-title';
 import {
     openAboutMenu,
     closeAboutMenu,
@@ -79,7 +90,7 @@ import {
     openErrorsMenu,
     closeErrorsMenu
 } from 'scratch-gui/src/reducers/menus';
-import {setFileHandle} from 'scratch-gui/src/reducers/tw.js';
+import {setFileHandle, setProjectError} from 'scratch-gui/src/reducers/tw.js';
 
 import collectMetadata from 'scratch-gui/src/lib/collect-metadata';
 
@@ -108,6 +119,7 @@ import SeeInsideButton from 'scratch-gui/src/components/menu-bar/tw-see-inside.j
 import {notScratchDesktop} from 'scratch-gui/src/lib/isScratchDesktop.js';
 import {APP_NAME} from 'scratch-gui/src/lib/brand.js';
 import TurboRustLogWidget from '../editor/gui/turborust-log-widget.jsx';
+import LoadScratchModal from '../editor/gui/turborust-load-scratch-modal.jsx';
 
 const ariaMessages = defineMessages({
     tutorials: {
@@ -212,6 +224,9 @@ MenuItemLink.propTypes = {
 class MenuBar extends React.Component {
     constructor (props) {
         super(props);
+        this.state = {
+            loadScratchModalOpen: false
+        };
         bindAll(this, [
             'handleClickSeeInside',
             'handleClickNew',
@@ -222,6 +237,9 @@ class MenuBar extends React.Component {
             'handleClickPackager',
             'handleClickDesktopSettings',
             'handleClickRestorePoints',
+            'handleClickLoadFromScratch',
+            'handleCloseLoadFromScratch',
+            'handleLoadFromScratch',
             'handleClickSeeCommunity',
             'handleClickShare',
             'handleSetMode',
@@ -279,6 +297,54 @@ class MenuBar extends React.Component {
     handleClickRestorePoints () {
         this.props.onClickRestorePoints();
         this.props.onRequestCloseFile();
+    }
+    handleClickLoadFromScratch () {
+        this.props.onRequestCloseFile();
+        this.setState({loadScratchModalOpen: true});
+    }
+    handleCloseLoadFromScratch () {
+        this.setState({loadScratchModalOpen: false});
+    }
+    async handleLoadFromScratch (projectId) {
+        if (typeof EditorPreload === 'undefined' || typeof EditorPreload.loadScratchProject !== 'function') {
+            throw new Error('Loading from Scratch is only available in the desktop app.');
+        }
+        const result = await EditorPreload.loadScratchProject(projectId);
+        const readyToReplaceProject = this.props.confirmReadyToReplaceProject(
+            this.props.intl.formatMessage(sharedMessages.replaceProjectWarning)
+        );
+        if (!readyToReplaceProject) {
+            this.setState({loadScratchModalOpen: false});
+            return;
+        }
+        this.setState({loadScratchModalOpen: false});
+        this.props.onRequestProjectUpload(this.props.loadingState);
+        this.props.onLoadingStarted();
+        this.props.onClearFileHandle();
+
+        let loadingSuccess = false;
+        try {
+            await new Promise(resolve => {
+                requestAnimationFrame(() => setTimeout(resolve));
+                setTimeout(resolve, 100);
+            });
+            this.props.vm.quit();
+            await this.props.vm.loadProject(result.data);
+            const title = (result.title || projectId || '').substring(0, 100);
+            if (title) {
+                this.props.onSetProjectTitle(title);
+                document.title = title;
+            }
+            if (this.props.vm.renderer && typeof this.props.vm.renderer.draw === 'function') {
+                this.props.vm.renderer.draw();
+            }
+            loadingSuccess = true;
+        } catch (error) {
+            console.error(error);
+            this.props.onLoadingFailed(error);
+        } finally {
+            this.props.onLoadingFinished(LoadingStates.LOADING_VM_FILE_UPLOAD, loadingSuccess);
+        }
     }
     handleClickSeeCommunity (waitForUpdate) {
         if (this.props.shouldSaveBeforeTransition()) {
@@ -635,6 +701,15 @@ class MenuBar extends React.Component {
                                             onClick={this.props.onStartSelectingFileUpload}
                                         >
                                             {this.props.intl.formatMessage(sharedMessages.loadFromComputerTitle)}
+                                        </MenuItem>
+                                        <MenuItem
+                                            onClick={this.handleClickLoadFromScratch}
+                                        >
+                                            <FormattedMessage
+                                                defaultMessage="Load from Scratch"
+                                                description="Menu bar item to load a project from Scratch by URL or ID"
+                                                id="tw.menuBar.loadFromScratch"
+                                            />
                                         </MenuItem>
                                         <SB3Downloader
                                             showSaveFilePicker={this.props.showSaveFilePicker}
@@ -1036,6 +1111,12 @@ class MenuBar extends React.Component {
             <React.Fragment>
                 {menuBar}
                 <TWNews />
+                {this.state.loadScratchModalOpen && (
+                    <LoadScratchModal
+                        onCancel={this.handleCloseLoadFromScratch}
+                        onLoadProject={this.handleLoadFromScratch}
+                    />
+                )}
             </React.Fragment>
         );
     }
@@ -1081,6 +1162,7 @@ MenuBar.propTypes = {
     isShowingProject: PropTypes.bool,
     isTotallyNormal: PropTypes.bool,
     isUpdating: PropTypes.bool,
+    loadingState: PropTypes.string,
     locale: PropTypes.string.isRequired,
     loginMenuOpen: PropTypes.bool,
     mode1920: PropTypes.bool,
@@ -1089,6 +1171,7 @@ MenuBar.propTypes = {
     mode220022BC: PropTypes.bool,
     modeMenuOpen: PropTypes.bool,
     modeNow: PropTypes.bool,
+    onClearFileHandle: PropTypes.func,
     onClickAbout: PropTypes.oneOfType([
         PropTypes.func, // button mode: call this callback when the About button is clicked
         PropTypes.arrayOf( // menu mode: list of items in the About menu
@@ -1114,6 +1197,9 @@ MenuBar.propTypes = {
     onClickSaveAsCopy: PropTypes.func,
     onClickSettings: PropTypes.func,
     onClickSettingsModal: PropTypes.func,
+    onLoadingFailed: PropTypes.func,
+    onLoadingFinished: PropTypes.func,
+    onLoadingStarted: PropTypes.func,
     onLogOut: PropTypes.func,
     onOpenRegistration: PropTypes.func,
     onOpenTipLibrary: PropTypes.func,
@@ -1126,7 +1212,9 @@ MenuBar.propTypes = {
     onRequestCloseMode: PropTypes.func,
     onRequestCloseSettings: PropTypes.func,
     onRequestOpenAbout: PropTypes.func,
+    onRequestProjectUpload: PropTypes.func,
     onSeeCommunity: PropTypes.func,
+    onSetProjectTitle: PropTypes.func,
     onSetTimeTravelMode: PropTypes.func,
     onShare: PropTypes.func,
     onStartSelectingFileUpload: PropTypes.func,
@@ -1166,6 +1254,7 @@ const mapStateToProps = (state, ownProps) => {
         isRtl: state.locales.isRtl,
         isUpdating: getIsUpdating(loadingState),
         isShowingProject: getIsShowingProject(loadingState),
+        loadingState: loadingState,
         locale: state.locales.locale,
         loginMenuOpen: loginMenuOpen(state),
         modeMenuOpen: modeMenuOpen(state),
@@ -1184,7 +1273,7 @@ const mapStateToProps = (state, ownProps) => {
     };
 };
 
-const mapDispatchToProps = dispatch => ({
+const mapDispatchToProps = (dispatch, ownProps) => ({
     onClickSeeInside: () => dispatch(setPlayer(false)),
     autoUpdateProject: () => dispatch(autoUpdateProject()),
     onOpenTipLibrary: () => dispatch(openTipsLibrary()),
@@ -1213,6 +1302,18 @@ const mapDispatchToProps = dispatch => ({
         dispatch(requestNewProject(needSave));
         dispatch(setFileHandle(null));
     },
+    onClearFileHandle: () => dispatch(setFileHandle(null)),
+    onRequestProjectUpload: loadingState => dispatch(requestProjectUpload(loadingState)),
+    onLoadingStarted: () => dispatch(openLoadingProject()),
+    onLoadingFailed: error => {
+        dispatch(setProjectError(error));
+        dispatch(openInvalidProjectModal());
+    },
+    onLoadingFinished: (loadingState, success) => {
+        dispatch(onLoadedProject(loadingState, ownProps.canSave, success));
+        dispatch(closeLoadingProject());
+    },
+    onSetProjectTitle: title => dispatch(setProjectTitle(title)),
     onClickRemix: () => dispatch(remixProject()),
     onClickSave: () => dispatch(manualUpdateProject()),
     onClickSaveAsCopy: () => dispatch(saveProjectAsCopy()),

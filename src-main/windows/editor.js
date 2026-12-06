@@ -623,6 +623,27 @@ class EditorWindow extends ProjectRunningWindow {
       };
     });
 
+    this.ipc.handle('load-scratch-project', async (event, projectId) => {
+      const cleanedId = String(projectId || '').trim();
+      if (!/^\d+$/.test(cleanedId)) {
+        throw new Error('Invalid Scratch project ID');
+      }
+      const metadata = await privilegedFetch.json(`https://api.scratch.mit.edu/projects/${cleanedId}`);
+      const token = metadata && metadata.project_token;
+      const title = (metadata && typeof metadata.title === 'string' && metadata.title.trim())
+        ? metadata.title
+        : cleanedId;
+      const projectUrl = token
+        ? `https://projects.scratch.mit.edu/${cleanedId}?token=${encodeURIComponent(token)}`
+        : `https://projects.scratch.mit.edu/${cleanedId}`;
+      const projectBuffer = await privilegedFetch(projectUrl);
+      return {
+        id: cleanedId,
+        title,
+        data: new Uint8Array(projectBuffer.buffer, projectBuffer.byteOffset, projectBuffer.byteLength)
+      };
+    });
+
     this.ipc.on('set-locale', async (event, locale) => {
       if (typeof locale === 'string' && settings.locale !== locale) {
         settings.locale = locale;

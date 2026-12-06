@@ -1,5 +1,6 @@
 import PropTypes from 'prop-types';
 import React from 'react';
+import classNames from 'classnames';
 import Button from 'scratch-gui/src/components/button/button.jsx';
 import {
     attachVmDiagnostics,
@@ -10,6 +11,7 @@ import {
     clearDiagLogs,
     markDiagRead
 } from './turborust-diagnostics.js';
+import styles from './turborust-log-widget.css';
 
 const detectMenuFromTarget = (el) => {
     if (!el || typeof el.closest !== 'function') {
@@ -51,11 +53,35 @@ const detectMenuFromTarget = (el) => {
     return {name: 'TurboRust UI', key: 'ui'};
 };
 
+/**
+ * Detects which horizontal side of the window the stage currently occupies,
+ * and returns the opposite side ('left' or 'right') so the logs panel opens
+ * without covering the stage by default.
+ */
+const detectOppositeOfStageSide = () => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+        return 'left';
+    }
+    const stageEl = document.querySelector(
+        '[class*="gui_stage-and-target-wrapper_"], [class*="stage-wrapper_stage-wrapper_"]'
+    );
+    if (stageEl && typeof stageEl.getBoundingClientRect === 'function') {
+        const rect = stageEl.getBoundingClientRect();
+        if (rect.width > 0) {
+            const stageCenterX = rect.left + (rect.width / 2);
+            return stageCenterX >= (window.innerWidth / 2) ? 'left' : 'right';
+        }
+    }
+    return document.documentElement.dir === 'rtl' ? 'right' : 'left';
+};
+
 class TurboRustLogWidget extends React.Component {
     constructor (props) {
         super(props);
         this.state = {
             open: false,
+            side: 'left',
+            hasCustomSide: false,
             filter: 'all',
             copied: false,
             snap: getDiagnosticsSnapshot(props.vm)
@@ -63,6 +89,8 @@ class TurboRustLogWidget extends React.Component {
         this.unsub = null;
         this.pollTimer = null;
         this.hoverTooltipRef = React.createRef();
+        this.hoverNameRef = React.createRef();
+        this.hoverFpsRef = React.createRef();
         this._hoverActive = false;
         this._hoverRaf = 0;
         this._mouseX = -9999;
@@ -82,6 +110,7 @@ class TurboRustLogWidget extends React.Component {
         this._domMutCount = 0;
         this._domMutWindowStart = 0;
         this.handleToggle = this.handleToggle.bind(this);
+        this.handleSwitchSide = this.handleSwitchSide.bind(this);
         this.handleCopy = this.handleCopy.bind(this);
         this.handleClear = this.handleClear.bind(this);
         this.handleGlobalMouseMove = this.handleGlobalMouseMove.bind(this);
@@ -205,7 +234,7 @@ class TurboRustLogWidget extends React.Component {
             const left = (this._mouseX + 180 > vw) ? Math.max(8, this._mouseX - 172) : (this._mouseX + 14);
             const top = (this._mouseY + 42 > vh) ? Math.max(8, this._mouseY - 34) : (this._mouseY + 14);
             tip.style.transform = `translate3d(${left}px, ${top}px, 0)`;
-            if (tip.style.display === 'none') {
+            if (tip.style.display === '' || tip.style.display === 'none') {
                 tip.style.display = 'flex';
             }
         }
@@ -262,15 +291,15 @@ class TurboRustLogWidget extends React.Component {
                         fps = Math.min(uiFps, codeRate);
                     }
                 }
-                const tip = this.hoverTooltipRef.current;
-                if (tip) {
-                    const nameEl = tip.firstChild;
-                    const fpsEl = tip.lastChild;
-                    if (nameEl) nameEl.textContent = menu.name;
-                    if (fpsEl) {
-                        fpsEl.textContent = `${fps} fps`;
-                        fpsEl.style.color = fps >= 45 ? '#3ee68a' : (fps >= 20 ? '#ffb84d' : '#ff6b7a');
-                    }
+                const nameEl = this.hoverNameRef.current;
+                const fpsEl = this.hoverFpsRef.current;
+                if (nameEl) nameEl.textContent = menu.name;
+                if (fpsEl) {
+                    fpsEl.textContent = `${fps} FPS`;
+                    const levelClass = fps >= 45
+                        ? styles.fpsGood
+                        : (fps >= 20 ? styles.fpsWarn : styles.fpsBad);
+                    fpsEl.className = `${styles.hoverTooltipFps} ${levelClass}`;
                 }
             }
         }
@@ -314,11 +343,19 @@ class TurboRustLogWidget extends React.Component {
         } else {
             this.stopHoverFpsMonitor();
         }
-        this.setState({
+        this.setState(prevState => ({
             open: nextOpen,
+            side: (nextOpen && !prevState.hasCustomSide) ? detectOppositeOfStageSide() : prevState.side,
             copied: false,
             snap: getDiagnosticsSnapshot(this.props.vm)
-        });
+        }));
+    }
+
+    handleSwitchSide () {
+        this.setState(prevState => ({
+            side: prevState.side === 'left' ? 'right' : 'left',
+            hasCustomSide: true
+        }));
     }
 
     handleCopy () {
@@ -339,11 +376,10 @@ class TurboRustLogWidget extends React.Component {
     }
 
     render () {
-        const {open, filter, copied, snap} = this.state;
+        const {open, side, filter, copied, snap} = this.state;
         const {buttonClassName, wrapperClassName} = this.props;
         const hasError = snap.errorCount > 0;
         const hasFreeze = snap.freezeCount > 0 || snap.lastStepMs >= 150;
-        const dotColor = hasError ? '#ff5566' : (hasFreeze ? '#ffb84d' : '#704cff');
         const badgeCount = snap.unreadErrors;
 
         const filteredLogs = snap.logs.filter(item => {
@@ -354,12 +390,18 @@ class TurboRustLogWidget extends React.Component {
             return true;
         });
 
-        const levelColor = (lvl) => {
-            if (lvl === 'error') return '#ff6b7a';
-            if (lvl === 'freeze') return '#ffb84d';
-            if (lvl === 'warn') return '#ffd479';
-            return '#9aa4b2';
-        };
+        const getEntryClass = (lvl) => classNames(styles.logEntry, {
+            [styles.logEntryError]: lvl === 'error',
+            [styles.logEntryFreeze]: lvl === 'freeze',
+            [styles.logEntryWarn]: lvl === 'warn'
+        });
+
+        const getSourceClass = (lvl) => classNames({
+            [styles.logSourceError]: lvl === 'error',
+            [styles.logSourceFreeze]: lvl === 'freeze',
+            [styles.logSourceWarn]: lvl === 'warn',
+            [styles.logSourceInfo]: lvl !== 'error' && lvl !== 'freeze' && lvl !== 'warn'
+        });
 
         return (
             <React.Fragment>
@@ -376,114 +418,68 @@ class TurboRustLogWidget extends React.Component {
                 {open && (
                     <div
                         ref={this.hoverTooltipRef}
-                        style={{
-                            position: 'fixed',
-                            top: 0,
-                            left: 0,
-                            zIndex: 100001,
-                            pointerEvents: 'none',
-                            display: 'none',
-                            alignItems: 'center',
-                            gap: '7px',
-                            padding: '4px 9px',
-                            borderRadius: '6px',
-                            background: 'rgba(22, 22, 30, 0.92)',
-                            border: '1px solid #704cff',
-                            boxShadow: '0 4px 14px rgba(0, 0, 0, 0.45)',
-                            color: '#e6e8f0',
-                            fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, monospace',
-                            fontSize: '11px',
-                            fontWeight: 600,
-                            whiteSpace: 'nowrap',
-                            willChange: 'transform'
-                        }}
+                        className={styles.hoverTooltip}
                     >
-                        <span>TurboRust UI</span>
-                        <span style={{color: '#3ee68a', fontFamily: 'Consolas, monospace'}}>-- fps</span>
+                        <span ref={this.hoverNameRef}>TurboRust UI</span>
+                        <span className={styles.hoverTooltipDivider} />
+                        <span
+                            ref={this.hoverFpsRef}
+                            className={classNames(styles.hoverTooltipFps, styles.fpsGood)}
+                        >
+                            -- FPS
+                        </span>
                     </div>
                 )}
 
                 {open && (
                     <div
                         data-tr-logs-panel="true"
-                        style={{
-                            position: 'fixed',
-                            top: '48px',
-                            right: '14px',
-                            width: '720px',
-                            maxWidth: 'calc(100vw - 28px)',
-                            maxHeight: 'calc(100vh - 68px)',
-                            zIndex: 99999,
-                            background: '#16161e',
-                            color: '#e6e8f0',
-                            border: '1px solid #704cff',
-                            borderRadius: '10px',
-                            boxShadow: '0 14px 40px rgba(0, 0, 0, 0.65)',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            overflow: 'hidden',
-                            fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, monospace',
-                            textAlign: 'left'
-                        }}
+                        className={classNames(
+                            styles.panel,
+                            side === 'left' ? styles.sideLeft : styles.sideRight
+                        )}
                     >
-                        <div
-                            style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                padding: '10px 14px',
-                                background: 'linear-gradient(90deg, #271b59 0%, #1b1b26 100%)',
-                                borderBottom: '1px solid rgba(112,76,255,0.4)'
-                            }}
-                        >
-                            <div style={{display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, fontSize: '13px'}}>
-                                <span style={{width: '9px', height: '9px', borderRadius: '50%', background: dotColor}} />
-                                <span>TurboRust Diagnostics & Freeze Inspector</span>
+                        <div className={styles.header}>
+                            <div className={styles.headerTitleGroup}>
+                                <span
+                                    className={classNames(styles.statusDot, {
+                                        [styles.statusDotError]: hasError,
+                                        [styles.statusDotWarn]: !hasError && hasFreeze,
+                                        [styles.statusDotOk]: !hasError && !hasFreeze
+                                    })}
+                                />
+                                <span>TurboRust Diagnostics</span>
                             </div>
-                            <div style={{display: 'flex', gap: '6px'}}>
+                            <div className={styles.headerActions}>
+                                <button
+                                    type="button"
+                                    onClick={this.handleSwitchSide}
+                                    className={styles.headerButton}
+                                    title={side === 'left' ? 'Move panel to right side' : 'Move panel to left side'}
+                                >
+                                    {side === 'left' ? 'Move Right →' : '← Move Left'}
+                                </button>
                                 <button
                                     type="button"
                                     onClick={this.handleCopy}
-                                    style={{
-                                        padding: '4px 10px',
-                                        borderRadius: '5px',
-                                        border: '1px solid #704cff',
-                                        background: copied ? '#2b8a57' : '#704cff',
-                                        color: '#fff',
-                                        fontSize: '11px',
-                                        fontWeight: 600,
-                                        cursor: 'pointer'
-                                    }}
+                                    className={classNames(styles.headerButton, {
+                                        [styles.headerButtonCopied]: copied
+                                    })}
                                 >
                                     {copied ? 'Copied!' : 'Copy Report'}
                                 </button>
                                 <button
                                     type="button"
                                     onClick={this.handleClear}
-                                    style={{
-                                        padding: '4px 10px',
-                                        borderRadius: '5px',
-                                        border: '1px solid rgba(255,255,255,0.2)',
-                                        background: '#262635',
-                                        color: '#ddd',
-                                        fontSize: '11px',
-                                        cursor: 'pointer'
-                                    }}
+                                    className={styles.headerButton}
                                 >
                                     Clear
                                 </button>
                                 <button
                                     type="button"
                                     onClick={this.handleToggle}
-                                    style={{
-                                        padding: '4px 9px',
-                                        borderRadius: '5px',
-                                        border: '1px solid rgba(255,255,255,0.2)',
-                                        background: '#262635',
-                                        color: '#fff',
-                                        fontSize: '11px',
-                                        cursor: 'pointer'
-                                    }}
+                                    className={styles.closeButton}
+                                    aria-label="Close"
                                 >
                                     ✕
                                 </button>
@@ -491,60 +487,67 @@ class TurboRustLogWidget extends React.Component {
                         </div>
 
                         {/* Health Metrics Grid */}
-                        <div
-                            style={{
-                                display: 'grid',
-                                gridTemplateColumns: 'repeat(4, 1fr)',
-                                gap: '6px',
-                                padding: '8px 12px',
-                                background: '#1c1c28',
-                                borderBottom: '1px solid rgba(255,255,255,0.08)',
-                                fontSize: '11px'
-                            }}
-                        >
-                            <div><strong>FPS:</strong> {snap.fps}</div>
-                            <div><strong>Tick:</strong> {snap.lastStepMs} ms (max {snap.maxStepMs})</div>
-                            <div><strong>Threads:</strong> {snap.activeThreads.length}</div>
-                            <div><strong>Clones / Draw:</strong> {snap.cloneCount} / {snap.drawableCount}</div>
-                            <div><strong>Heap:</strong> {snap.heapMB !== null ? `${snap.heapMB} MB` : 'N/A'}</div>
-                            <div><strong>WASM JIT:</strong> {snap.jitCompiledCount} procs ({snap.jitErrorCount} err)</div>
-                            <div><strong>Rust Core:</strong> {snap.nativeReady ? 'Active' : 'Off'} / WASM: {snap.wasmReady ? 'Active' : 'Off'}</div>
-                            <div><strong>Errors / Freezes:</strong> <span style={{color: hasError ? '#ff6b7a' : '#3ee68a'}}>{snap.errorCount}</span> / <span style={{color: hasFreeze ? '#ffb84d' : '#3ee68a'}}>{snap.freezeCount}</span></div>
+                        <div className={styles.metricsGrid}>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>FPS: </span>
+                                {snap.fps}
+                            </div>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>Tick: </span>
+                                {snap.lastStepMs} ms (max {snap.maxStepMs})
+                            </div>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>Threads: </span>
+                                {snap.activeThreads.length}
+                            </div>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>Clones / Draw: </span>
+                                {snap.cloneCount} / {snap.drawableCount}
+                            </div>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>Heap: </span>
+                                {snap.heapMB !== null ? `${snap.heapMB} MB` : 'N/A'}
+                            </div>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>WASM JIT: </span>
+                                {snap.jitCompiledCount} procs ({snap.jitErrorCount} err)
+                            </div>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>Rust / WASM: </span>
+                                {snap.nativeReady ? 'On' : 'Off'} / {snap.wasmReady ? 'On' : 'Off'}
+                            </div>
+                            <div className={styles.metricItem}>
+                                <span className={styles.metricLabel}>Errors / Freezes: </span>
+                                <span className={hasError ? styles.fpsBad : styles.fpsGood}>{snap.errorCount}</span>
+                                {' / '}
+                                <span className={hasFreeze ? styles.fpsWarn : styles.fpsGood}>{snap.freezeCount}</span>
+                            </div>
                         </div>
 
                         {/* Active Threads Section (Freeze Locator) */}
-                        <div
-                            style={{
-                                padding: '8px 12px',
-                                borderBottom: '1px solid rgba(255,255,255,0.08)',
-                                maxHeight: '130px',
-                                overflowY: 'auto',
-                                background: '#14141c',
-                                fontSize: '11px'
-                            }}
-                        >
-                            <div style={{fontWeight: 700, marginBottom: '4px', color: '#a899ff'}}>
-                                Live VM Threads ({snap.activeThreads.length}) — inspect here if a project looks stuck:
+                        <div className={styles.threadsSection}>
+                            <div className={styles.sectionHeading}>
+                                Live VM Threads ({snap.activeThreads.length})
                             </div>
                             {snap.activeThreads.length === 0 ? (
-                                <div style={{color: '#777'}}>No threads currently running.</div>
+                                <div className={styles.mutedText}>No threads currently running.</div>
                             ) : (
                                 snap.activeThreads.slice(0, 15).map((t, idx) => (
                                     <div
                                         key={`${t.targetName}-${t.topBlock}-${idx}`}
-                                        style={{
-                                            display: 'flex',
-                                            justifyContent: 'space-between',
-                                            padding: '2px 0',
-                                            borderBottom: '1px solid rgba(255,255,255,0.04)',
-                                            fontFamily: 'Consolas, monospace'
-                                        }}
+                                        className={styles.threadRow}
                                     >
                                         <span>
-                                            <span style={{color: t.isWarp ? '#ffb84d' : '#7dd3fc'}}>[{t.status}{t.isWarp ? ' WARP' : ''}]</span>{' '}
+                                            <span
+                                                className={classNames(styles.threadBadge, {
+                                                    [styles.threadBadgeWarp]: t.isWarp
+                                                })}
+                                            >
+                                                [{t.status}{t.isWarp ? ' WARP' : ''}]
+                                            </span>{' '}
                                             <strong>{t.targetName}</strong> → {t.procCode || t.topOpcode}
                                         </span>
-                                        <span style={{color: '#888'}}>
+                                        <span className={styles.threadMeta}>
                                             {t.isCompiled ? 'compiled' : 'interp'} · depth {t.stackDepth}
                                         </span>
                                     </div>
@@ -553,15 +556,7 @@ class TurboRustLogWidget extends React.Component {
                         </div>
 
                         {/* Filter Tabs */}
-                        <div
-                            style={{
-                                display: 'flex',
-                                gap: '6px',
-                                padding: '6px 12px',
-                                background: '#1a1a24',
-                                borderBottom: '1px solid rgba(255,255,255,0.08)'
-                            }}
-                        >
+                        <div className={styles.filterBar}>
                             {[
                                 ['all', `All (${snap.logs.length})`],
                                 ['profiler', 'FPS Profiler'],
@@ -573,16 +568,9 @@ class TurboRustLogWidget extends React.Component {
                                     key={id}
                                     type="button"
                                     onClick={() => this.setState({filter: id})}
-                                    style={{
-                                        padding: '3px 9px',
-                                        borderRadius: '4px',
-                                        border: 'none',
-                                        background: filter === id ? '#704cff' : '#2a2a3a',
-                                        color: '#fff',
-                                        fontSize: '11px',
-                                        fontWeight: filter === id ? 700 : 500,
-                                        cursor: 'pointer'
-                                    }}
+                                    className={classNames(styles.filterTab, {
+                                        [styles.filterTabActive]: filter === id
+                                    })}
                                 >
                                     {label}
                                 </button>
@@ -590,58 +578,66 @@ class TurboRustLogWidget extends React.Component {
                         </div>
 
                         {/* Event Log Stream / Live FPS Profiler */}
-                        <div
-                            style={{
-                                flex: 1,
-                                overflowY: 'auto',
-                                padding: '8px 12px',
-                                fontFamily: 'Consolas, monospace',
-                                fontSize: '11px',
-                                lineHeight: 1.45
-                            }}
-                        >
+                        <div className={styles.contentArea}>
                             {filter === 'profiler' ? (() => {
                                 const prof = getFrameProfilerSnapshot();
                                 const isHealthy = prof.bottleneck.startsWith('Healthy');
                                 return (
-                                    <div style={{display: 'flex', flexDirection: 'column', gap: '8px'}}>
+                                    <div className={styles.profilerStack}>
                                         <div
-                                            style={{
-                                                padding: '8px 10px',
-                                                borderRadius: '6px',
-                                                background: isHealthy ? 'rgba(62, 230, 138, 0.12)' : 'rgba(255, 184, 77, 0.14)',
-                                                borderLeft: `3px solid ${isHealthy ? '#3ee68a' : '#ffb84d'}`
-                                            }}
+                                            className={classNames(
+                                                styles.profilerBanner,
+                                                isHealthy ? styles.profilerBannerHealthy : styles.profilerBannerWarn
+                                            )}
                                         >
-                                            <div style={{fontSize: '10px', color: '#9aa4b2', textTransform: 'uppercase'}}>Detected Bottleneck</div>
-                                            <div style={{fontSize: '12px', fontWeight: 700, color: isHealthy ? '#3ee68a' : '#ffd479', marginTop: '2px'}}>
+                                            <div className={styles.profilerBannerLabel}>Detected Bottleneck</div>
+                                            <div
+                                                className={classNames(
+                                                    styles.profilerBannerValue,
+                                                    isHealthy ? styles.fpsGood : styles.fpsWarn
+                                                )}
+                                            >
                                                 {prof.bottleneck}
                                             </div>
                                         </div>
-                                        <div style={{display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px'}}>
-                                            <div style={{background: '#1c1c28', padding: '7px 9px', borderRadius: '5px'}}>
-                                                <div style={{color: '#8f98a8', fontSize: '10px'}}>UI Main Thread</div>
-                                                <div style={{fontSize: '12px', fontWeight: 700}}>{prof.uiFps} FPS</div>
-                                                <div style={{color: '#9aa4b2', fontSize: '10px'}}>avg {prof.avgFrameMs} ms · max {prof.worstFrameMs} ms</div>
+                                        <div className={styles.profilerCards}>
+                                            <div className={styles.profilerCard}>
+                                                <div className={styles.profilerCardLabel}>UI Main Thread</div>
+                                                <div className={styles.profilerCardValue}>{prof.uiFps} FPS</div>
+                                                <div className={styles.profilerCardSub}>avg {prof.avgFrameMs} ms · max {prof.worstFrameMs} ms</div>
                                             </div>
-                                            <div style={{background: '#1c1c28', padding: '7px 9px', borderRadius: '5px'}}>
-                                                <div style={{color: '#8f98a8', fontSize: '10px'}}>VM / Stage WebGL</div>
-                                                <div style={{fontSize: '12px', fontWeight: 700}}>{prof.lastVmMs} ms / {prof.lastRenderMs} ms</div>
-                                                <div style={{color: '#9aa4b2', fontSize: '10px'}}>Long tasks (&gt;50ms): {prof.longTaskCount}</div>
+                                            <div className={styles.profilerCard}>
+                                                <div className={styles.profilerCardLabel}>VM / Stage WebGL</div>
+                                                <div className={styles.profilerCardValue}>{prof.lastVmMs} ms / {prof.lastRenderMs} ms</div>
+                                                <div className={styles.profilerCardSub}>Long tasks (&gt;50ms): {prof.longTaskCount}</div>
                                             </div>
-                                            <div style={{background: '#1c1c28', padding: '7px 9px', borderRadius: '5px'}}>
-                                                <div style={{color: '#8f98a8', fontSize: '10px'}}>Code Editor Draw</div>
-                                                <div style={{fontSize: '12px', fontWeight: 700}}>Tile {prof.lastTileDrawMs} ms · Drag {prof.lastDragFrameMs} ms</div>
-                                                <div style={{color: '#9aa4b2', fontSize: '10px'}}>Baking in flight: {prof.bakingInFlight}</div>
+                                            <div className={styles.profilerCard}>
+                                                <div className={styles.profilerCardLabel}>Code Editor Draw</div>
+                                                <div className={styles.profilerCardValue}>Tile {prof.lastTileDrawMs} ms · Drag {prof.lastDragFrameMs} ms</div>
+                                                <div className={styles.profilerCardSub}>Baking in flight: {prof.bakingInFlight}</div>
                                             </div>
                                         </div>
-                                        <div style={{background: '#1c1c28', padding: '8px 10px', borderRadius: '5px'}}>
-                                            <div style={{color: '#a899ff', fontWeight: 700, marginBottom: '4px'}}>Code Editor DOM, Input &amp; Unbaked Stacks</div>
-                                            <div>Total Scripts: <strong>{prof.totalScripts}</strong> · Baked GPU: <strong style={{color: '#3ee68a'}}>{prof.bakedStacks}</strong> · Live SVG: <strong style={{color: prof.liveSvgStacks > 2 ? '#ffb84d' : '#3ee68a'}}>{prof.liveSvgStacks}</strong> · Lazy: <strong>{prof.lazyStacks}</strong></div>
-                                            <div style={{marginTop: '3px'}}>DOM Nodes — Doc: <strong>{prof.docTotalNodes}</strong> · MainSVG: <strong>{prof.mainSvgTotalNodes}</strong> · Blocks: <strong style={{color: prof.svgDomNodes > 1200 ? '#ff6b7a' : '#3ee68a'}}>{prof.svgDomNodes}</strong> · Flyout: <strong style={{color: prof.flyoutDomNodes > 2000 ? '#ff6b7a' : '#3ee68a'}}>{prof.flyoutDomNodes}</strong></div>
-                                            <div style={{marginTop: '3px'}}>Input/DOM — Mouse: <strong>{prof.mouseEventsPerSec}/s</strong> (gap <strong>{prof.maxMouseGapMs}ms</strong>) · DOM Mutations: <strong>{prof.domMutationsPerSec}/s</strong> · p95 Frame: <strong>{prof.p95FrameMs}ms</strong></div>
+                                        <div className={styles.profilerDetailCard}>
+                                            <div className={styles.profilerDetailTitle}>Code Editor DOM, Input &amp; Unbaked Stacks</div>
+                                            <div>
+                                                Total Scripts: <strong>{prof.totalScripts}</strong>
+                                                {' · '}Baked GPU: <strong className={styles.fpsGood}>{prof.bakedStacks}</strong>
+                                                {' · '}Live SVG: <strong className={prof.liveSvgStacks > 2 ? styles.fpsWarn : styles.fpsGood}>{prof.liveSvgStacks}</strong>
+                                                {' · '}Lazy: <strong>{prof.lazyStacks}</strong>
+                                            </div>
+                                            <div>
+                                                DOM Nodes — Doc: <strong>{prof.docTotalNodes}</strong>
+                                                {' · '}MainSVG: <strong>{prof.mainSvgTotalNodes}</strong>
+                                                {' · '}Blocks: <strong className={prof.svgDomNodes > 1200 ? styles.fpsBad : styles.fpsGood}>{prof.svgDomNodes}</strong>
+                                                {' · '}Flyout: <strong className={prof.flyoutDomNodes > 2000 ? styles.fpsBad : styles.fpsGood}>{prof.flyoutDomNodes}</strong>
+                                            </div>
+                                            <div>
+                                                Input/DOM — Mouse: <strong>{prof.mouseEventsPerSec}/s</strong> (gap <strong>{prof.maxMouseGapMs}ms</strong>)
+                                                {' · '}DOM Mutations: <strong>{prof.domMutationsPerSec}/s</strong>
+                                                {' · '}p95 Frame: <strong>{prof.p95FrameMs}ms</strong>
+                                            </div>
                                             {prof.unbakedDetails.length > 0 && (
-                                                <div style={{marginTop: '4px', color: '#ffd479', fontSize: '10px'}}>
+                                                <div className={styles.fpsWarn}>
                                                     Unbaked: {prof.unbakedDetails.map(u => `[#${u.slot} ${u.type} ${u.blocks}b ${u.w}x${u.h} ${u.nodes}n -> ${u.reason}]`).join(' ')}
                                                 </div>
                                             )}
@@ -649,43 +645,22 @@ class TurboRustLogWidget extends React.Component {
                                     </div>
                                 );
                             })() : (filteredLogs.length === 0 ? (
-                                <div style={{color: '#777', padding: '12px 0'}}>
+                                <div className={styles.logEmpty}>
                                     No diagnostic events recorded yet. Any thread crash, compile error, slow tick (&gt;150ms), or WASM fallback will appear here with stack trace.
                                 </div>
                             ) : (
                                 filteredLogs.map(item => (
                                     <div
                                         key={item.id}
-                                        style={{
-                                            padding: '5px 7px',
-                                            marginBottom: '5px',
-                                            borderRadius: '5px',
-                                            background: item.level === 'error'
-                                                ? 'rgba(255, 68, 85, 0.12)'
-                                                : (item.level === 'freeze' ? 'rgba(255, 184, 77, 0.12)' : 'rgba(255,255,255,0.03)'),
-                                            borderLeft: `3px solid ${levelColor(item.level)}`
-                                        }}
+                                        className={getEntryClass(item.level)}
                                     >
                                         <div>
-                                            <span style={{color: '#777'}}>[{item.ts}]</span>{' '}
-                                            <strong style={{color: levelColor(item.level)}}>[{item.source}]</strong>{' '}
+                                            <span className={styles.logTimestamp}>[{item.ts}]</span>{' '}
+                                            <strong className={getSourceClass(item.level)}>[{item.source}]</strong>{' '}
                                             <span>{item.message}</span>
                                         </div>
                                         {item.detail && (
-                                            <pre
-                                                style={{
-                                                    margin: '4px 0 0 0',
-                                                    padding: '4px 6px',
-                                                    background: 'rgba(0,0,0,0.35)',
-                                                    borderRadius: '4px',
-                                                    color: '#b8bfd0',
-                                                    whiteSpace: 'pre-wrap',
-                                                    wordBreak: 'break-word',
-                                                    fontSize: '10px',
-                                                    maxHeight: '110px',
-                                                    overflowY: 'auto'
-                                                }}
-                                            >
+                                            <pre className={styles.logDetail}>
                                                 {item.detail}
                                             </pre>
                                         )}

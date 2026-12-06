@@ -2206,8 +2206,10 @@ export const patchScratchBlocks = (ScratchBlocks) => {
             };
         }
 
-        // rAF-coalesced wheel scroll & zoom: prevents high-Hz mouse/trackpad wheels from
-        // triggering 3-5x getMetrics()/scrollbar.resize()/SVG re-rasterizations per frame!
+        // Smooth frame-rate-independent wheel scrolling for both Code Editor & Block Palette,
+        // matching Chromium's native smooth scroll feel in the costume/sound selectors.
+        const SMOOTH_SCROLL_TAU_MS = 55;
+
         const origOnMouseWheel = wsProto.onMouseWheel_;
         if (typeof origOnMouseWheel === 'function') {
             wsProto.onMouseWheel_ = function (e) {
@@ -2217,6 +2219,12 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 e.preventDefault();
                 const multiplier = e.deltaMode === 0x1 ? (ScratchBlocks.LINE_SCROLL_MULTIPLIER || 20) : 1;
                 if (e.ctrlKey) {
+                    if (this._trWheelScroll && this._trWheelScroll.raf) {
+                        cancelAnimationFrame(this._trWheelScroll.raf);
+                        this._trWheelScroll.raf = 0;
+                        this._trWheelScroll.remX = 0;
+                        this._trWheelScroll.remY = 0;
+                    }
                     if (!this._trWheelZoom) {
                         this._trWheelZoom = {delta: 0, clientX: 0, clientY: 0, raf: 0};
                     }
@@ -2244,34 +2252,196 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 }
 
                 if (!this._trWheelScroll) {
-                    this._trWheelScroll = {dx: 0, dy: 0, raf: 0, metricsTime: 0};
+                    this._trWheelScroll = {
+                        remX: 0,
+                        remY: 0,
+                        raf: 0,
+                        lastTs: 0,
+                        metricsTime: 0,
+                        lastScrollX: this.scrollX || 0,
+                        lastScrollY: this.scrollY || 0
+                    };
                 }
                 const wsScroll = this._trWheelScroll;
+                let addX = 0;
+                let addY = 0;
                 if (e.shiftKey && e.deltaX === 0) {
-                    wsScroll.dx += e.deltaY * multiplier;
+                    addX = e.deltaY * multiplier;
                 } else {
-                    wsScroll.dx += e.deltaX * multiplier;
-                    wsScroll.dy += e.deltaY * multiplier;
+                    addX = e.deltaX * multiplier;
+                    addY = e.deltaY * multiplier;
                 }
+                if (addX === 0 && addY === 0) return;
+
+                // Cancel opposing momentum immediately when the user reverses direction
+                if (addX !== 0 && wsScroll.remX !== 0 && ((addX > 0) !== (wsScroll.remX > 0))) {
+                    wsScroll.remX = 0;
+                }
+                if (addY !== 0 && wsScroll.remY !== 0 && ((addY > 0) !== (wsScroll.remY > 0))) {
+                    wsScroll.remY = 0;
+                }
+                wsScroll.remX += addX;
+                wsScroll.remY += addY;
+
                 if (!wsScroll.raf) {
-                    wsScroll.raf = requestAnimationFrame(() => {
+                    const nowStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                    wsScroll.lastTs = nowStart;
+                    wsScroll.lastScrollX = this.scrollX;
+                    wsScroll.lastScrollY = this.scrollY;
+
+                    const stepWorkspaceScroll = (ts) => {
                         wsScroll.raf = 0;
-                        const dx = wsScroll.dx;
-                        const dy = wsScroll.dy;
-                        wsScroll.dx = 0;
-                        wsScroll.dy = 0;
-                        if ((dx === 0 && dy === 0) || !this.rendered) return;
-                        if (this.currentGesture_) this.currentGesture_.cancel();
-                        if (ScratchBlocks.WidgetDiv) ScratchBlocks.WidgetDiv.hide(true);
-                        if (ScratchBlocks.DropDownDiv) ScratchBlocks.DropDownDiv.hideWithoutAnimation();
-                        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-                        if (!this.startDragMetrics || (now - wsScroll.metricsTime) > 250) {
-                            this.startDragMetrics = this.getMetrics();
-                            wsScroll.metricsTime = now;
+                        if (!this.rendered || (typeof this.isDragging === 'function' && this.isDragging())) {
+                            wsScroll.remX = 0;
+                            wsScroll.remY = 0;
+                            return;
                         }
-                        this.scroll(this.scrollX - dx, this.scrollY - dy);
-                    });
+                        // Abort if an external scroll (e.g. scrollbar drag or centerOnBlock) moved the viewport
+                        if (
+                            Math.abs(this.scrollX - wsScroll.lastScrollX) > 2 ||
+                            Math.abs(this.scrollY - wsScroll.lastScrollY) > 2
+                        ) {
+                            wsScroll.remX = 0;
+                            wsScroll.remY = 0;
+                            return;
+                        }
+                        const now = typeof ts === 'number' ? ts : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+                        const dt = Math.min(48, Math.max(4, now - wsScroll.lastTs));
+                        wsScroll.lastTs = now;
+                        const alpha = 1 - Math.exp(-dt / SMOOTH_SCROLL_TAU_MS);
+
+                        let stepX = 0;
+                        let stepY = 0;
+                        if (Math.abs(wsScroll.remX) <= 0.4) {
+                            stepX = wsScroll.remX;
+                            wsScroll.remX = 0;
+                        } else {
+                            stepX = wsScroll.remX * alpha;
+                            wsScroll.remX -= stepX;
+                        }
+                        if (Math.abs(wsScroll.remY) <= 0.4) {
+                            stepY = wsScroll.remY;
+                            wsScroll.remY = 0;
+                        } else {
+                            stepY = wsScroll.remY * alpha;
+                            wsScroll.remY -= stepY;
+                        }
+
+                        if (stepX !== 0 || stepY !== 0) {
+                            if (this.currentGesture_) this.currentGesture_.cancel();
+                            if (ScratchBlocks.WidgetDiv) ScratchBlocks.WidgetDiv.hide(true);
+                            if (ScratchBlocks.DropDownDiv) ScratchBlocks.DropDownDiv.hideWithoutAnimation();
+                            if (!this.startDragMetrics || (now - wsScroll.metricsTime) > 250) {
+                                this.startDragMetrics = this.getMetrics();
+                                wsScroll.metricsTime = now;
+                            }
+                            this.scroll(this.scrollX - stepX, this.scrollY - stepY);
+                            wsScroll.lastScrollX = this.scrollX;
+                            wsScroll.lastScrollY = this.scrollY;
+                        }
+
+                        if (Math.abs(wsScroll.remX) > 0.05 || Math.abs(wsScroll.remY) > 0.05) {
+                            wsScroll.raf = requestAnimationFrame(stepWorkspaceScroll);
+                        }
+                    };
+
+                    wsScroll.raf = requestAnimationFrame(stepWorkspaceScroll);
                 }
+            };
+        }
+
+        // Smooth wheel scrolling for the Block Palette (VerticalFlyout)
+        const vFlyoutProto = ScratchBlocks.VerticalFlyout && ScratchBlocks.VerticalFlyout.prototype;
+        if (vFlyoutProto && typeof vFlyoutProto.wheel_ === 'function' && !vFlyoutProto._trSmoothWheelPatched) {
+            vFlyoutProto._trSmoothWheelPatched = true;
+            vFlyoutProto.wheel_ = function (e) {
+                // Stop any category-click auto-scroll
+                this.scrollTarget = null;
+
+                let delta = e.deltaY;
+                if (e.deltaMode === 1) {
+                    delta *= (ScratchBlocks.LINE_SCROLL_MULTIPLIER || 20);
+                }
+
+                if (delta && this.scrollbar_) {
+                    if (ScratchBlocks.WidgetDiv) ScratchBlocks.WidgetDiv.hide(true);
+                    if (ScratchBlocks.DropDownDiv) ScratchBlocks.DropDownDiv.hideWithoutAnimation();
+
+                    const metrics = this.getMetrics_();
+                    const curPos = metrics.viewTop - metrics.contentTop;
+                    const limit = Math.max(0, metrics.contentHeight - metrics.viewHeight);
+
+                    if (!this._trFlyoutSmoothScroll) {
+                        this._trFlyoutSmoothScroll = {
+                            targetPos: null,
+                            raf: 0,
+                            lastTs: 0,
+                            lastAppliedPos: curPos
+                        };
+                    }
+                    const fs = this._trFlyoutSmoothScroll;
+                    if (!fs.raf || fs.targetPos === null || Math.abs(curPos - fs.lastAppliedPos) > 2) {
+                        fs.targetPos = curPos;
+                    } else {
+                        // Cancel opposing momentum immediately on direction reversal
+                        const currentRem = fs.targetPos - curPos;
+                        if (currentRem !== 0 && ((delta > 0) !== (currentRem > 0))) {
+                            fs.targetPos = curPos;
+                        }
+                    }
+                    fs.targetPos = Math.max(0, Math.min(limit, fs.targetPos + delta));
+
+                    if (!fs.raf) {
+                        fs.lastTs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                        fs.lastAppliedPos = curPos;
+
+                        const stepFlyoutScroll = (ts) => {
+                            fs.raf = 0;
+                            if (
+                                this.scrollTarget !== null ||
+                                !this.scrollbar_ ||
+                                (typeof this.isVisible === 'function' && !this.isVisible())
+                            ) {
+                                fs.targetPos = null;
+                                return;
+                            }
+                            const m = this.getMetrics_();
+                            const cur = m.viewTop - m.contentTop;
+                            const maxPos = Math.max(0, m.contentHeight - m.viewHeight);
+
+                            // Abort if an external scroll (e.g. dragging the flyout scrollbar) moved it
+                            if (Math.abs(cur - fs.lastAppliedPos) > 2) {
+                                fs.targetPos = null;
+                                return;
+                            }
+
+                            fs.targetPos = Math.max(0, Math.min(maxPos, fs.targetPos));
+                            const diff = fs.targetPos - cur;
+                            if (Math.abs(diff) <= 0.5) {
+                                this.scrollbar_.set(fs.targetPos);
+                                fs.lastAppliedPos = fs.targetPos;
+                                fs.targetPos = null;
+                                return;
+                            }
+
+                            const now = typeof ts === 'number' ? ts : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+                            const dt = Math.min(48, Math.max(4, now - fs.lastTs));
+                            fs.lastTs = now;
+                            const alpha = 1 - Math.exp(-dt / SMOOTH_SCROLL_TAU_MS);
+                            const nextPos = Math.max(0, Math.min(maxPos, cur + diff * alpha));
+
+                            this.scrollbar_.set(nextPos);
+                            const updatedMetrics = this.getMetrics_();
+                            fs.lastAppliedPos = updatedMetrics.viewTop - updatedMetrics.contentTop;
+                            fs.raf = requestAnimationFrame(stepFlyoutScroll);
+                        };
+
+                        fs.raf = requestAnimationFrame(stepFlyoutScroll);
+                    }
+                }
+
+                e.preventDefault();
+                e.stopPropagation();
             };
         }
 
