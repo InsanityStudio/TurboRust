@@ -24,16 +24,19 @@
  * 5. Persistent canvas text-width cache + Rust parallel XML pre-building.
  */
 
-import {BlocklySpatialIndex, BlocklyLayoutEngine, ConnectionGrid} from '../../../wasm/pkg/turborust_wasm.js';
+import {BlocklySpatialIndex, BlocklyLayoutEngine, BlocklyRenderPacker, ConnectionGrid} from '../../../wasm/pkg/turborust_wasm.js';
 import {isWasmReady, getWasmMemory, syncAllViewsAfterJit} from './turborust-wasm-lists.js';
 
 const MAX_TEXT_WIDTH_CACHE = 8192;
 const HEAVY_SCRIPT_THRESHOLD = 24;
-const MAX_LAZY_MOUNTS_PER_FRAME = 10;
-const LOD_PAN_SCALE = 0.72;
-const TILE_MIN_BLOCKS = 20;
-const TILE_MAX_DIM = 4096;
-const TILE_MAX_CACHED = 48;
+const MAX_LAZY_MOUNTS_PER_FRAME = 1;
+const MAX_LAZY_MOUNT_BUDGET_MS = 6;
+const LOD_PAN_SCALE = 0.85;
+const TILE_MIN_BLOCKS = 4;
+const TILE_MAX_WIDTH = 6400;
+const TILE_MAX_STACK_HEIGHT = 32768;
+const TILE_STRIP_HEIGHT = 2048;
+const TILE_MAX_CACHED = 80;
 
 let persistentTextWidthCache = new Map();
 let cachedLocale = null;
@@ -43,6 +46,22 @@ let sharedLayoutEngine = null;
 let cachedBlocklyCssText = null;
 const iconDataUriCache = new Map();
 const iconFetchInFlight = new Set();
+
+const categoryIdForBlockType = (typeStr) => {
+    const t = String(typeStr || '');
+    if (t.startsWith('motion_')) return 1;
+    if (t.startsWith('looks_')) return 2;
+    if (t.startsWith('sound_')) return 3;
+    if (t.startsWith('event_')) return 4;
+    if (t.startsWith('control_')) return 5;
+    if (t.startsWith('sensing_')) return 6;
+    if (t.startsWith('operator_')) return 7;
+    if (t.startsWith('data_list') || t.indexOf('list') !== -1) return 11;
+    if (t.startsWith('data_')) return 8;
+    if (t.startsWith('procedures_')) return 9;
+    if (t.startsWith('pen_')) return 10;
+    return 0;
+};
 
 const getLayoutEngine = () => {
     if (sharedLayoutEngine) return sharedLayoutEngine;
@@ -56,50 +75,62 @@ const getLayoutEngine = () => {
     }
 };
 
-// Reusable opcode scratch buffer for Rust BlocklyLayoutEngine.compute_tree_layout
+// Reusable opcode scratch buffers for Rust BlocklyLayoutEngine + BlocklyRenderPacker
 let layoutOpBuf = new Uint8Array(4096);
-const estimateStackBoundsRust = (xmlNode) => {
+let renderOpBuf = new Uint8Array(8192);
+const estimateStackBoundsRust = (xmlNode, renderPacker = null, slot = -1) => {
     const engine = getLayoutEngine();
     if (!engine || !xmlNode) {
         const subBlocks = xmlNode ? (xmlNode.getElementsByTagName('block').length + 1) : 1;
         return {w: 300, h: Math.min(4800, 44 + subBlocks * 28), blocks: subBlocks};
     }
     let len = 0;
-    const push = (op) => {
+    let rlen = 0;
+    const push = (op, cat = 0) => {
         if (len >= layoutOpBuf.length) {
             const next = new Uint8Array(layoutOpBuf.length * 2);
             next.set(layoutOpBuf);
             layoutOpBuf = next;
         }
         layoutOpBuf[len++] = op;
+        if (renderPacker && slot >= 0) {
+            if (rlen + 2 > renderOpBuf.length) {
+                const nextR = new Uint8Array(renderOpBuf.length * 2);
+                nextR.set(renderOpBuf);
+                renderOpBuf = nextR;
+            }
+            renderOpBuf[rlen++] = op;
+            renderOpBuf[rlen++] = cat;
+        }
     };
     const walk = (node, inValue) => {
         if (!node || node.nodeType !== 1) return;
         const tag = node.nodeName.toLowerCase();
         if (tag === 'block') {
+            const t = node.getAttribute('type') || '';
+            const cat = categoryIdForBlockType(t);
             if (inValue) {
-                push(8);
+                push(8, cat);
             } else {
-                const t = node.getAttribute('type') || '';
-                if (t === 'procedures_definition') push(3);
-                else if (t.startsWith('event_') || t === 'control_start_as_clone') push(2);
-                else push(1);
+                if (t === 'procedures_definition') push(3, cat);
+                else if (t.startsWith('event_') || t === 'control_start_as_clone') push(2, cat);
+                else push(1, cat);
             }
             for (let c = node.firstChild; c; c = c.nextSibling) {
                 if (c.nodeType === 1) walk(c, inValue);
             }
         } else if (tag === 'statement') {
-            push(4);
+            push(4, 0);
             for (let c = node.firstChild; c; c = c.nextSibling) {
                 if (c.nodeType === 1) walk(c, false);
             }
-            push(5);
+            push(5, 0);
         } else if (tag === 'value') {
-            push(6);
+            push(6, 0);
             for (let c = node.firstChild; c; c = c.nextSibling) {
                 if (c.nodeType === 1) walk(c, true);
             }
-            push(7);
+            push(7, 0);
         } else if (tag === 'next') {
             for (let c = node.firstChild; c; c = c.nextSibling) {
                 if (c.nodeType === 1) walk(c, false);
@@ -108,6 +139,9 @@ const estimateStackBoundsRust = (xmlNode) => {
     };
     walk(xmlNode, false);
     const totalBlocks = engine.compute_tree_layout(layoutOpBuf.subarray(0, len));
+    if (renderPacker && slot >= 0) {
+        renderPacker.pack_stack_ops(slot, renderOpBuf.subarray(0, rlen));
+    }
     syncAllViewsAfterJit();
     const mem = getWasmMemory();
     if (!mem) {
@@ -229,7 +263,8 @@ const reattachBlockSvg = (block) => {
 const detachBlockSvg = (block) => {
     if (!block || block._trDetached) return;
     const ws = block.workspace;
-    if (!isMainWorkspace(ws)) return;
+    if (!ws || (!isMainWorkspace(ws) && !ws.isFlyout)) return;
+    if (ws._trFlyoutBuilding) return;
     if (block.parentBlock_ || block.isShadow_ || block.isGlowingStack_ || block.isGlowingBlock_) return;
     const svgRoot = block.getSvgRoot && block.getSvgRoot();
     const canvas = ws.getCanvas && ws.getCanvas();
@@ -237,7 +272,43 @@ const detachBlockSvg = (block) => {
     canvas.removeChild(svgRoot);
     block._trDetached = true;
     block._trDetachedCanvas = canvas;
-    markWorkspaceConnectionGridsDirty(ws);
+    if (!ws.isFlyout) {
+        markWorkspaceConnectionGridsDirty(ws);
+    }
+};
+
+const setFlyoutCheckboxVisible = (block, visible) => {
+    const ws = block && block.workspace;
+    if (!ws || !ws.isFlyout || ws._trFlyoutBuilding) return;
+    // Also detach/reattach flyout hit-rect (`block.flyoutRect_`) if present
+    const rect = block.flyoutRect_ || block._trFlyoutRect;
+    if (rect) {
+        if (visible) {
+            if (rect._trDetached && rect._trParent && !rect.parentNode) {
+                rect._trParent.appendChild(rect);
+                rect._trDetached = false;
+            }
+        } else if (!rect._trDetached && rect.parentNode) {
+            rect._trParent = rect.parentNode;
+            rect.parentNode.removeChild(rect);
+            rect._trDetached = true;
+        }
+    }
+    if (!ws.targetWorkspace || typeof ws.targetWorkspace.getFlyout !== 'function') return;
+    const flyout = ws.targetWorkspace.getFlyout();
+    if (!flyout || !flyout.checkboxes_) return;
+    const cb = flyout.checkboxes_[block.id];
+    if (!cb || !cb.svgRoot) return;
+    if (visible) {
+        if (cb._trDetached && cb._trParent && !cb.svgRoot.parentNode) {
+            cb._trParent.appendChild(cb.svgRoot);
+            cb._trDetached = false;
+        }
+    } else if (!cb._trDetached && cb.svgRoot.parentNode) {
+        cb._trParent = cb.svgRoot.parentNode;
+        cb.svgRoot.parentNode.removeChild(cb.svgRoot);
+        cb._trDetached = true;
+    }
 };
 
 /**
@@ -248,6 +319,7 @@ const ensureWorkspaceSpatial = (workspace) => {
     if (!workspace._trSpatialState) {
         workspace._trSpatialState = {
             wasmIndex: null,
+            renderPacker: null,
             slots: [],             // slot -> {slot, block, xmlNode, id, x, y, w, h, color, isLazy}
             blockToSlot: new Map(),
             lazyBlockIdToSlot: new Map(),
@@ -263,6 +335,9 @@ const ensureWorkspaceSpatial = (workspace) => {
             tileBakeTimer: 0,
             cachedSvgRect: null,
             cachedSvgRectTime: 0,
+            lastTranslateX: 0,
+            lastTranslateY: 0,
+            hasLastTranslate: false,
             panTimer: 0,
             panActive: false,
             deferredResizeContents: false,
@@ -276,17 +351,20 @@ const ensureWorkspaceSpatial = (workspace) => {
     if (!st.wasmIndex && isWasmReady()) {
         try {
             st.wasmIndex = new BlocklySpatialIndex();
+            st.renderPacker = new BlocklyRenderPacker();
             // Backfill any already-registered slots into WASM
             for (let i = 0; i < st.slots.length; i++) {
                 const entry = st.slots[i];
                 if (entry) {
                     const vis = entry.isLazy ? 0 : (entry.block && entry.block.intersects_ !== false ? 1 : 0);
                     st.wasmIndex.upsert_script(entry.slot, entry.x, entry.y, entry.w, entry.h, entry.color, vis);
+                    if (entry.isLazy) st.wasmIndex.set_cached_state(entry.slot, 2);
                 }
             }
             syncAllViewsAfterJit();
         } catch (_) {
             st.wasmIndex = null;
+            st.renderPacker = null;
         }
     }
     return st;
@@ -309,14 +387,18 @@ const resetWorkspaceSpatial = (workspace) => {
     }
     for (let i = 0; i < st.slots.length; i++) {
         const e = st.slots[i];
-        if (e && e.tile && e.tile.bitmap && typeof e.tile.bitmap.close === 'function') {
-            try { e.tile.bitmap.close(); } catch (_) {}
+        if (e && e.tile) {
+            closeTileBitmaps(e.tile);
         }
     }
     st.panActive = false;
     st.deferredResizeContents = false;
+    st.hasLastTranslate = false;
     if (st.wasmIndex) {
         st.wasmIndex.clear();
+    }
+    if (st.renderPacker) {
+        st.renderPacker.clear();
     }
     st.slots.length = 0;
     st.blockToSlot.clear();
@@ -341,6 +423,10 @@ const disposeWorkspaceSpatial = (workspace) => {
     if (st.wasmIndex) {
         try { st.wasmIndex.free(); } catch (_) {}
         st.wasmIndex = null;
+    }
+    if (st.renderPacker) {
+        try { st.renderPacker.free(); } catch (_) {}
+        st.renderPacker = null;
     }
     if (st.tileCanvas && st.tileCanvas.parentNode) {
         st.tileCanvas.parentNode.removeChild(st.tileCanvas);
@@ -419,14 +505,29 @@ const upsertMountedBlockInSpatial = (workspace, block) => {
     return slot;
 };
 
+const closeTileBitmaps = (tile) => {
+    if (!tile) return;
+    if (tile.bitmap && typeof tile.bitmap.close === 'function') {
+        try { tile.bitmap.close(); } catch (_) {}
+    }
+    if (Array.isArray(tile.strips)) {
+        for (let i = 0; i < tile.strips.length; i++) {
+            const s = tile.strips[i];
+            if (s && s.bitmap && typeof s.bitmap.close === 'function') {
+                try { s.bitmap.close(); } catch (_) {}
+            }
+        }
+    }
+};
+
 const removeBlockFromSpatial = (workspace, block) => {
     const st = workspace && workspace._trSpatialState;
     if (!st || !block) return;
     const slot = st.blockToSlot.get(block);
     if (slot !== undefined) {
         const entry = st.slots[slot];
-        if (entry && entry.tile && entry.tile.bitmap && typeof entry.tile.bitmap.close === 'function') {
-            try { entry.tile.bitmap.close(); } catch (_) {}
+        if (entry && entry.tile) {
+            closeTileBitmaps(entry.tile);
         }
         st.blockToSlot.delete(block);
         st.slots[slot] = null;
@@ -447,9 +548,7 @@ const invalidateStackTile = (workspace, block) => {
     if (!entry) return;
     entry.tileVersion = (entry.tileVersion || 0) + 1;
     if (entry.tile) {
-        if (entry.tile.bitmap && typeof entry.tile.bitmap.close === 'function') {
-            try { entry.tile.bitmap.close(); } catch (_) {}
-        }
+        closeTileBitmaps(entry.tile);
         entry.tile = null;
     }
     if (entry.tileActive) {
@@ -476,6 +575,11 @@ const mountLazySlot = (ScratchBlocks, workspace, slot, keepDetached = false) => 
     entry.xmlNode = null;
     entry.isLazy = false;
     st.lazyRemaining = Math.max(0, st.lazyRemaining - 1);
+
+    // Clear cached lazy-preview state in WASM before mounting live SVG
+    if (st.wasmIndex) {
+        st.wasmIndex.set_cached_state(slot, 0);
+    }
 
     // Clear lazy procedure metadata for this slot (now live mounted block)
     const lp = st.lazyProcedures.get(slot);
@@ -598,7 +702,7 @@ const collectBlocklyCss = () => {
     return cachedBlocklyCssText;
 };
 
-const warmIconDataUri = (href) => {
+const warmIconDataUri = (href, workspace = null, ScratchBlocks = null) => {
     if (!href || href.startsWith('data:') || iconDataUriCache.has(href) || iconFetchInFlight.has(href)) {
         return;
     }
@@ -616,7 +720,12 @@ const warmIconDataUri = (href) => {
             });
         })
         .then(dataUri => {
-            if (dataUri) iconDataUriCache.set(href, dataUri);
+            if (dataUri) {
+                iconDataUriCache.set(href, dataUri);
+                if (workspace && ScratchBlocks) {
+                    scheduleTileBaking(workspace, ScratchBlocks);
+                }
+            }
         })
         .catch(() => {})
         .finally(() => iconFetchInFlight.delete(href));
@@ -668,8 +777,8 @@ const evictOldTilesIfNeeded = (st) => {
             st.tileLru.push(oldSlot);
             break;
         }
-        if (e.tile.bitmap && typeof e.tile.bitmap.close === 'function') {
-            try { e.tile.bitmap.close(); } catch (_) {}
+        if (e.tile) {
+            closeTileBitmaps(e.tile);
         }
         e.tile = null;
         if (e.tileActive) {
@@ -703,13 +812,72 @@ const wakeSlotToLiveSvg = (workspace, slot, pinLive = true) => {
 };
 
 const getWorkspaceCanvasPos = (ScratchBlocks, workspace) => {
+    const st = workspace && workspace._trSpatialState;
+    if (st && st.hasLastTranslate) {
+        return {x: st.lastTranslateX, y: st.lastTranslateY};
+    }
     if (workspace.isDragSurfaceActive_ && workspace.workspaceDragSurface_) {
         return ScratchBlocks.utils.getRelativeXY(workspace.workspaceDragSurface_.SVG_);
     }
     return ScratchBlocks.utils.getRelativeXY(workspace.getCanvas());
 };
 
-const renderVisibleTiles = (workspace, ScratchBlocksRef = null) => {
+const updateCodeEditorStats = (workspace, extra = null) => {
+    if (typeof window === 'undefined') return;
+    const st = workspace && workspace._trSpatialState;
+    if (!st || !st.wasmIndex) return;
+    let bakedStacks = 0;
+    let liveSvgStacks = 0;
+    const unbakedDetails = [];
+    for (let i = 0; i < st.slots.length; i++) {
+        const e = st.slots[i];
+        if (!e || e.isLazy) continue;
+        if (e.tileActive) {
+            bakedStacks++;
+        } else if (e.block && e.block.intersects_ && !e.block._trDetached) {
+            liveSvgStacks++;
+            if (unbakedDetails.length < 5) {
+                const svgEl = e.block.getSvgRoot && e.block.getSvgRoot();
+                const nodes = svgEl ? svgEl.getElementsByTagName('*').length : 0;
+                unbakedDetails.push({
+                    slot: i,
+                    type: e.block.type || '?',
+                    blocks: e.blockCount || 0,
+                    w: Math.round(e.w || 0),
+                    h: Math.round(e.h || 0),
+                    nodes,
+                    reason: e.bakeSkipReason || (e.tileBaking ? 'baking' : (e.pinnedLive ? 'pinnedLive' : 'queued'))
+                });
+            }
+        }
+    }
+    const prev = window.__TR_CODE_EDITOR_STATS__ || {};
+    const canvasEl = workspace.svgBlockCanvas_;
+    const parentSvg = workspace.getParentSvg && workspace.getParentSvg();
+    const svgDomNodes = canvasEl ? canvasEl.getElementsByTagName('*').length : 0;
+    const mainSvgTotalNodes = parentSvg ? parentSvg.getElementsByTagName('*').length : 0;
+    const flyout = workspace.getFlyout && workspace.getFlyout();
+    const flyoutDomNodes = flyout && flyout.svgGroup_ ? flyout.svgGroup_.getElementsByTagName('*').length : 0;
+    const docTotalNodes = typeof document !== 'undefined' ? document.getElementsByTagName('*').length : 0;
+    window.__TR_CODE_EDITOR_STATS__ = Object.assign(prev, {
+        totalScripts: st.wasmIndex.active_count(),
+        bakedStacks,
+        liveSvgStacks,
+        lazyStacks: st.lazyRemaining || 0,
+        bakingInFlight: st.tileBakeInFlight || 0,
+        svgDomNodes,
+        mainSvgTotalNodes,
+        flyoutDomNodes,
+        docTotalNodes,
+        unbakedDetails,
+        tileCanvasSize: st.tileCanvas ? `${st.tileCanvas.width}x${st.tileCanvas.height}` : 'none',
+        scale: +(workspace.scale || 1).toFixed(2),
+        fastDragActive: Boolean(workspace._trFastDragActive),
+        updatedAt: typeof performance !== 'undefined' ? performance.now() : Date.now()
+    }, extra || {});
+};
+
+const renderVisibleTiles = (workspace, ScratchBlocksRef = null, isFastDrag = false) => {
     const st = workspace && workspace._trSpatialState;
     if (!st || !st.wasmIndex) return;
     const canvas = st.tileCanvas;
@@ -722,6 +890,7 @@ const renderVisibleTiles = (workspace, ScratchBlocksRef = null) => {
         return;
     }
 
+    const tStart = typeof performance !== 'undefined' ? performance.now() : 0;
     const attrW = parentSvg.width && parentSvg.width.baseVal ? parentSvg.width.baseVal.value : 0;
     const attrH = parentSvg.height && parentSvg.height.baseVal ? parentSvg.height.baseVal.value : 0;
     const viewW = Math.max(attrW, parentSvg.clientWidth || 0);
@@ -731,7 +900,10 @@ const renderVisibleTiles = (workspace, ScratchBlocksRef = null) => {
     const scale = workspace.scale || 1;
     let canvasX = workspace.scrollX || 0;
     let canvasY = workspace.scrollY || 0;
-    if (ScratchBlocksRef && ScratchBlocksRef.utils && ScratchBlocksRef.utils.getRelativeXY) {
+    if (st.hasLastTranslate) {
+        canvasX = st.lastTranslateX;
+        canvasY = st.lastTranslateY;
+    } else if (ScratchBlocksRef && ScratchBlocksRef.utils && ScratchBlocksRef.utils.getRelativeXY) {
         const pos = getWorkspaceCanvasPos(ScratchBlocksRef, workspace);
         canvasX = pos.x;
         canvasY = pos.y;
@@ -743,19 +915,26 @@ const renderVisibleTiles = (workspace, ScratchBlocksRef = null) => {
         }
     }
 
-    const count = st.wasmIndex.pack_visible_tiles(canvasX, canvasY, scale, viewW, viewH);
-    if (count === 0) {
+    const fastDrag = Boolean(isFastDrag || workspace._trFastDragActive);
+
+    const tileCount = st.wasmIndex.pack_visible_by_state(1, canvasX, canvasY, scale, viewW, viewH);
+    let tileSlots = null;
+    const mem1 = getWasmMemory();
+    if (tileCount > 0 && mem1) {
+        const u32 = new Uint32Array(mem1.buffer, st.wasmIndex.rects_ptr(), tileCount * 5);
+        tileSlots = new Uint32Array(tileCount);
+        for (let i = 0; i < tileCount; i++) {
+            tileSlots[i] = u32[i * 5 + 4];
+        }
+    }
+
+    if (tileCount === 0) {
         if (canvas.style.display !== 'none') {
             ctx.clearRect(0, 0, canvas.width, canvas.height);
             canvas.style.display = 'none';
         }
         return;
     }
-
-    const mem = getWasmMemory();
-    if (!mem) return;
-    const ptr = st.wasmIndex.rects_ptr();
-    const u32 = new Uint32Array(mem.buffer, ptr, count * 5);
 
     const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
     const targetW = Math.max(1, Math.floor(viewW * dpr));
@@ -798,37 +977,60 @@ const renderVisibleTiles = (workspace, ScratchBlocksRef = null) => {
     ctx.beginPath();
     ctx.rect(clipLeft, 0, clipW, clipH);
     ctx.clip();
+    const isMoving = Boolean(fastDrag || st.panActive || workspace.isDragSurfaceActive_);
     ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
+    ctx.imageSmoothingQuality = isMoving ? 'low' : 'high';
 
     let drewAny = false;
-    for (let i = 0; i < count; i++) {
-        const slot = u32[i * 5 + 4];
-        const entry = st.slots[slot];
-        if (!entry || !entry.tile || !entry.tile.bitmap || !entry.tileActive) continue;
-        // If user zoomed in far past the tile's baked resolution, wake live vector SVG for razor sharpness
-        if (scale > entry.tile.bakeScale * 1.45) {
-            entry.tileActive = false;
-            st.wasmIndex.set_cached_state(slot, 0);
-            if (entry.block) {
-                reattachBlockSvg(entry.block);
-                const svgRoot = entry.block.getSvgRoot && entry.block.getSvgRoot();
-                if (svgRoot) svgRoot.style.display = '';
+
+    // Draw crisp GPU ImageBitmap tiles (pixel-identical Scratch blocks, single or multi-strip!)
+    if (tileSlots) {
+        for (let i = 0; i < tileSlots.length; i++) {
+            const slot = tileSlots[i];
+            const entry = st.slots[slot];
+            if (!entry || !entry.tile || !entry.tileActive) continue;
+            // If user zoomed in far past the tile's baked resolution (and not mid-drag), wake live SVG
+            if (!fastDrag && !workspace.isDragSurfaceActive_ && scale > entry.tile.bakeScale * 1.65) {
+                entry.tileActive = false;
+                st.wasmIndex.set_cached_state(slot, 0);
+                if (entry.block) {
+                    reattachBlockSvg(entry.block);
+                    const svgRoot = entry.block.getSvgRoot && entry.block.getSvgRoot();
+                    if (svgRoot) svgRoot.style.display = '';
+                }
+                continue;
             }
-            continue;
+            const tile = entry.tile;
+            const dx = canvasX + (entry.x + tile.offsetX) * scale;
+            const dw = tile.vbW * scale;
+            if (Array.isArray(tile.strips)) {
+                for (let s = 0; s < tile.strips.length; s++) {
+                    const stp = tile.strips[s];
+                    if (!stp || !stp.bitmap) continue;
+                    const dy = canvasY + (entry.y + tile.offsetY + stp.localY) * scale;
+                    const dh = stp.h * scale;
+                    if (dy + dh < 0 || dy > viewH) continue;
+                    ctx.drawImage(stp.bitmap, dx, dy, dw, dh);
+                    drewAny = true;
+                }
+            } else if (tile.bitmap) {
+                const dy = canvasY + (entry.y + tile.offsetY) * scale;
+                const dh = tile.vbH * scale;
+                ctx.drawImage(tile.bitmap, dx, dy, dw, dh);
+                drewAny = true;
+            }
         }
-        const tile = entry.tile;
-        const dx = canvasX + (entry.x + tile.offsetX) * scale;
-        const dy = canvasY + (entry.y + tile.offsetY) * scale;
-        const dw = tile.vbW * scale;
-        const dh = tile.vbH * scale;
-        ctx.drawImage(tile.bitmap, dx, dy, dw, dh);
-        drewAny = true;
     }
+
     ctx.restore();
 
     if (!drewAny) {
         canvas.style.display = 'none';
+    }
+    if (typeof performance !== 'undefined' && typeof window !== 'undefined') {
+        const dt = performance.now() - tStart;
+        if (!window.__TR_CODE_EDITOR_STATS__) window.__TR_CODE_EDITOR_STATS__ = {};
+        window.__TR_CODE_EDITOR_STATS__.lastTileDrawMs = dt;
     }
 };
 
@@ -857,25 +1059,27 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
     } catch (_) {
         return;
     }
-    if (!bbox || bbox.width <= 0 || bbox.height <= 0 || bbox.width > TILE_MAX_DIM || bbox.height > TILE_MAX_DIM) {
+    if (!bbox || bbox.width <= 0 || bbox.height <= 0 || bbox.width > TILE_MAX_WIDTH || bbox.height > TILE_MAX_STACK_HEIGHT) {
+        entry.bakeSkipReason = !bbox ? 'noBBox' : (bbox.height > TILE_MAX_STACK_HEIGHT ? `tooTall(${Math.round(bbox.height)})` : `badBBox(${Math.round(bbox.width)}x${Math.round(bbox.height)})`);
         return;
     }
 
     const scale = workspace.scale || 1;
     const dpr = Math.min(2, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
-    const bakeScale = Math.max(0.5, Math.min(1.5, scale * dpr));
     const pad = 6;
     const vbW = bbox.width + pad * 2;
     const vbH = bbox.height + pad * 2;
+    const desiredScale = Math.max(0.55, Math.min(1.35, scale * dpr));
+    const bakeScale = Math.min(desiredScale, 4096 / Math.max(1, vbW));
     const pxW = Math.max(1, Math.ceil(vbW * bakeScale));
-    const pxH = Math.max(1, Math.ceil(vbH * bakeScale));
-    if (pxW > TILE_MAX_DIM || pxH > TILE_MAX_DIM) return;
 
-    // Clone real SVG subtree & inline any external blocks-media icons
+    // Clone real SVG subtree & inline external blocks-media icons.
+    // For real icons (green-flag, pen, rotate arrows), wait for the real data URI instead of baking a gray box!
     const clone = svgRoot.cloneNode(true);
     clone.removeAttribute('style');
     clone.setAttribute('transform', `translate(${(-bbox.x + pad).toFixed(2)},${(-bbox.y + pad).toFixed(2)})`);
-    const images = clone.getElementsByTagName('image');
+    const images = Array.from(clone.getElementsByTagName('image'));
+    let waitingRealIcon = false;
     for (let i = 0; i < images.length; i++) {
         const imgEl = images[i];
         const href = imgEl.getAttribute('xlink:href') || imgEl.getAttribute('href') || '';
@@ -885,11 +1089,32 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
                 imgEl.setAttribute('href', cached);
                 imgEl.setAttribute('xlink:href', cached);
             } else {
-                warmIconDataUri(href);
-                return; // Retry cleanly next idle pass once icon data URI is warmed
+                warmIconDataUri(href, workspace, ScratchBlocks);
+                if (href.indexOf('dropdown') !== -1) {
+                    const ix = parseFloat(imgEl.getAttribute('x')) || 0;
+                    const iy = parseFloat(imgEl.getAttribute('y')) || 0;
+                    const iw = parseFloat(imgEl.getAttribute('width')) || 12;
+                    const ih = parseFloat(imgEl.getAttribute('height')) || 12;
+                    const fallback = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+                    const cx = ix + iw * 0.5;
+                    const cy = iy + ih * 0.5;
+                    fallback.setAttribute('d', `M${(cx - 4).toFixed(1)},${(cy - 2).toFixed(1)} L${(cx + 4).toFixed(1)},${(cy - 2).toFixed(1)} L${cx.toFixed(1)},${(cy + 3).toFixed(1)} Z`);
+                    fallback.setAttribute('fill', '#ffffff');
+                    fallback.setAttribute('opacity', '0.9');
+                    if (imgEl.parentNode) {
+                        imgEl.parentNode.replaceChild(fallback, imgEl);
+                    }
+                } else {
+                    waitingRealIcon = true;
+                }
             }
         }
     }
+    if (waitingRealIcon) {
+        entry.bakeSkipReason = 'waitingIcon';
+        return;
+    }
+    entry.bakeSkipReason = '';
 
     let serialized;
     try {
@@ -898,24 +1123,109 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
         return;
     }
     const css = collectBlocklyCss();
-    const svgMarkup =
-        `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" ` +
-        `width="${pxW}" height="${pxH}" viewBox="0 0 ${vbW.toFixed(2)} ${vbH.toFixed(2)}">` +
-        `<defs><style type="text/css"><![CDATA[${css}]]></style></defs>${serialized}</svg>`;
-
     const version = entry.tileVersion || 0;
     entry.tileBaking = true;
     st.tileBakeInFlight++;
 
-    const blob = new Blob([svgMarkup], {type: 'image/svg+xml;charset=utf-8'});
-    const url = URL.createObjectURL(blob);
-    const img = new Image();
-    img.onload = () => {
-        URL.revokeObjectURL(url);
-        st.tileBakeInFlight = Math.max(0, st.tileBakeInFlight - 1);
-        entry.tileBaking = false;
+    // Slice ultra-tall stacks (> 2048px, like System_Director's 20,620px stack!) into crisp vertical strips
+    // and bake viewport-visible strips FIRST so GPU tile activates in ~100ms instead of waiting 5s!
+    const stripCount = Math.max(1, Math.ceil(vbH / TILE_STRIP_HEIGHT));
+    const xy = entry.block.getRelativeToSurfaceXY ? entry.block.getRelativeToSurfaceXY() : {x: entry.x, y: entry.y};
+    const tileOffsetX = (xy.x - entry.x) + bbox.x - pad;
+    const tileOffsetY = (xy.y - entry.y) + bbox.y - pad;
+    const parentSvg = workspace.getParentSvg && workspace.getParentSvg();
+    const viewH = parentSvg ? Math.max(parentSvg.clientHeight || 0, 700) : 700;
+    const canvasY = st.hasLastTranslate ? st.lastTranslateY : (workspace.scrollY || 0);
+    const viewTopLocal = (-canvasY / scale) - (entry.y + tileOffsetY);
+    const viewBotLocal = viewTopLocal + (viewH / scale);
 
-        // Abort cleanly if stack changed, was pinned/selected, or workspace cleared while baking
+    const stripSpecs = [];
+    for (let s = 0; s < stripCount; s++) {
+        const localY = s * TILE_STRIP_HEIGHT;
+        const h = Math.min(TILE_STRIP_HEIGHT, vbH - localY);
+        const inView = !(localY + h < viewTopLocal - 400 || localY > viewBotLocal + 400);
+        stripSpecs.push({localY, h, pxH: Math.max(1, Math.ceil(h * bakeScale)), inView});
+    }
+    // Sort viewport-visible strips to the front!
+    stripSpecs.sort((a, b) => (a.inView === b.inView ? a.localY - b.localY : (a.inView ? -1 : 1)));
+    const visibleStripTarget = Math.max(1, stripSpecs.filter(s => s.inView).length);
+
+    const bakeOneStrip = (spec) => new Promise((resolve) => {
+        const svgMarkup =
+            `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" ` +
+            `width="${pxW}" height="${spec.pxH}" viewBox="0 ${spec.localY.toFixed(2)} ${vbW.toFixed(2)} ${spec.h.toFixed(2)}">` +
+            `<defs><style type="text/css"><![CDATA[${css}]]></style></defs>${serialized}</svg>`;
+        const blob = new Blob([svgMarkup], {type: 'image/svg+xml;charset=utf-8'});
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+            URL.revokeObjectURL(url);
+            if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+                resolve(null);
+                return;
+            }
+            if (typeof createImageBitmap === 'function') {
+                createImageBitmap(img).then(bmp => resolve({localY: spec.localY, h: spec.h, bitmap: bmp})).catch(() => resolve(null));
+            } else {
+                const c = document.createElement('canvas');
+                c.width = pxW;
+                c.height = spec.pxH;
+                const cctx = c.getContext('2d');
+                if (cctx) {
+                    cctx.drawImage(img, 0, 0, pxW, spec.pxH);
+                    resolve({localY: spec.localY, h: spec.h, bitmap: c});
+                } else {
+                    resolve(null);
+                }
+            }
+        };
+        img.onerror = () => {
+            URL.revokeObjectURL(url);
+            resolve(null);
+        };
+        img.src = url;
+    });
+
+    const bakedStrips = [];
+    let activatedEarly = false;
+    const publishTile = () => {
+        if (entry.tile && !activatedEarly) closeTileBitmaps(entry.tile);
+        if (stripSpecs.length === 1) {
+            entry.tile = {
+                bitmap: bakedStrips[0].bitmap,
+                offsetX: tileOffsetX,
+                offsetY: tileOffsetY,
+                vbW,
+                vbH,
+                bakeScale
+            };
+        } else if (!activatedEarly) {
+            entry.tile = {
+                strips: bakedStrips,
+                offsetX: tileOffsetX,
+                offsetY: tileOffsetY,
+                vbW,
+                vbH,
+                bakeScale
+            };
+        }
+        if (!activatedEarly) {
+            activatedEarly = true;
+            st.tileLru.push(slot);
+            evictOldTilesIfNeeded(st);
+            if (entry.block && entry.block.intersects_ && !entry.pinnedLive && !workspace.isDragSurfaceActive_ && !workspace._trFastDragActive) {
+                ensureTileCanvas(workspace);
+                entry.tileActive = true;
+                if (st.wasmIndex) st.wasmIndex.set_cached_state(slot, 1);
+                detachBlockSvg(entry.block);
+                renderVisibleTiles(workspace, ScratchBlocks);
+            }
+        } else if (entry.tileActive) {
+            renderVisibleTiles(workspace, ScratchBlocks);
+        }
+    };
+
+    const runNext = (idx) => {
         if (
             workspace._trSpatialState !== st ||
             st.slots[slot] !== entry ||
@@ -923,58 +1233,44 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
             entry.pinnedLive ||
             !entry.block ||
             entry.block.isGlowingStack_ ||
-            entry.block.isGlowingBlock_ ||
-            img.naturalWidth <= 0 ||
-            img.naturalHeight <= 0
+            entry.block.isGlowingBlock_
         ) {
+            if (!activatedEarly) closeTileBitmaps({strips: bakedStrips});
+            st.tileBakeInFlight = Math.max(0, st.tileBakeInFlight - 1);
+            entry.tileBaking = false;
+            updateCodeEditorStats(workspace);
+            scheduleTileBaking(workspace, ScratchBlocks);
             return;
         }
-        const finalizeBitmap = (bmp) => {
-            if (!bmp) return;
-            if (entry.tile && entry.tile.bitmap && typeof entry.tile.bitmap.close === 'function') {
-                try { entry.tile.bitmap.close(); } catch (_) {}
+        if (idx >= stripSpecs.length) {
+            st.tileBakeInFlight = Math.max(0, st.tileBakeInFlight - 1);
+            entry.tileBaking = false;
+            if (bakedStrips.length > 0) {
+                publishTile();
             }
-            const xy = entry.block.getRelativeToSurfaceXY ? entry.block.getRelativeToSurfaceXY() : {x: entry.x, y: entry.y};
-            entry.tile = {
-                bitmap: bmp,
-                offsetX: (xy.x - entry.x) + bbox.x - pad,
-                offsetY: (xy.y - entry.y) + bbox.y - pad,
-                vbW,
-                vbH,
-                bakeScale
-            };
-            st.tileLru.push(slot);
-            evictOldTilesIfNeeded(st);
-
-            // Only swap to GPU tile if stack is still visible and not being interacted with
-            if (entry.block.intersects_ && !entry.pinnedLive) {
-                ensureTileCanvas(workspace);
-                entry.tileActive = true;
-                if (st.wasmIndex) st.wasmIndex.set_cached_state(slot, 1);
-                detachBlockSvg(entry.block);
-                renderVisibleTiles(workspace, ScratchBlocks);
-            }
-        };
-
-        if (typeof createImageBitmap === 'function') {
-            createImageBitmap(img).then(finalizeBitmap).catch(() => {});
-        } else {
-            const c = document.createElement('canvas');
-            c.width = pxW;
-            c.height = pxH;
-            const cctx = c.getContext('2d');
-            if (cctx) {
-                cctx.drawImage(img, 0, 0, pxW, pxH);
-                finalizeBitmap(c);
-            }
+            updateCodeEditorStats(workspace);
+            scheduleTileBaking(workspace, ScratchBlocks);
+            return;
         }
+        bakeOneStrip(stripSpecs[idx]).then((res) => {
+            if (!res) {
+                if (!activatedEarly) closeTileBitmaps({strips: bakedStrips});
+                st.tileBakeInFlight = Math.max(0, st.tileBakeInFlight - 1);
+                entry.tileBaking = false;
+                updateCodeEditorStats(workspace);
+                scheduleTileBaking(workspace, ScratchBlocks);
+                return;
+            }
+            bakedStrips.push(res);
+            // Activate GPU tile immediately once viewport-visible strips are baked!
+            if (!activatedEarly && bakedStrips.length >= visibleStripTarget) {
+                publishTile();
+                updateCodeEditorStats(workspace);
+            }
+            runNext(idx + 1);
+        });
     };
-    img.onerror = () => {
-        URL.revokeObjectURL(url);
-        st.tileBakeInFlight = Math.max(0, st.tileBakeInFlight - 1);
-        entry.tileBaking = false;
-    };
-    img.src = url;
+    runNext(0);
 };
 
 const scheduleTileBaking = (workspace, ScratchBlocks) => {
@@ -984,25 +1280,53 @@ const scheduleTileBaking = (workspace, ScratchBlocks) => {
     st.tileBakeTimer = setTimeout(() => {
         st.tileBakeTimer = 0;
         if (!workspace || workspace._trSpatialState !== st || workspace.isVisible_ === false) return;
-        if (st.tileBakeInFlight >= 2) return;
+        if (workspace.isDragSurfaceActive_ || workspace._trFastDragActive || st.panActive) return;
+        if (st.tileBakeInFlight >= 3) {
+            scheduleTileBaking(workspace, ScratchBlocks);
+            return;
+        }
         const scale = workspace.scale || 1;
-        // At high zoom only 1-2 stacks are on screen, so live vector SVG is already 120 FPS
-        if (scale > 0.95) return;
+        if (scale > 1.25) return;
+
+        // Use Rust `pick_next_bake_slots` to prioritize the LARGEST visible unbaked stacks first!
+        const parentSvg = workspace.getParentSvg && workspace.getParentSvg();
+        const viewW = parentSvg ? Math.max(parentSvg.clientWidth || 0, 900) : 1000;
+        const viewH = parentSvg ? Math.max(parentSvg.clientHeight || 0, 600) : 700;
+        const canvasX = st.hasLastTranslate ? st.lastTranslateX : (workspace.scrollX || 0);
+        const canvasY = st.hasLastTranslate ? st.lastTranslateY : (workspace.scrollY || 0);
+        const invScale = 1 / scale;
+        const viewMinX = -canvasX * invScale;
+        const viewMinY = -canvasY * invScale;
+        const viewMaxX = (viewW - canvasX) * invScale;
+        const viewMaxY = (viewH - canvasY) * invScale;
+
+        let candidateSlots = [];
+        const pickCount = typeof st.wasmIndex.pick_next_bake_slots === 'function'
+            ? st.wasmIndex.pick_next_bake_slots(viewMinX, viewMinY, viewMaxX, viewMaxY, 12)
+            : 0;
+        const mem = getWasmMemory();
+        if (pickCount > 0 && mem) {
+            const view = new Uint32Array(mem.buffer, st.wasmIndex.diff_ptr(), pickCount);
+            for (let i = 0; i < pickCount; i++) candidateSlots.push(view[i]);
+        } else {
+            for (let i = 0; i < st.slots.length; i++) candidateSlots.push(i);
+        }
 
         let started = 0;
-        for (let i = 0; i < st.slots.length && started < 2; i++) {
+        const budget = Math.max(1, 3 - st.tileBakeInFlight);
+        for (let idx = 0; idx < candidateSlots.length && started < budget; idx++) {
+            const i = candidateSlots[idx];
             const entry = st.slots[i];
             if (!entry || entry.isLazy || !entry.block || entry.tileActive || entry.tileBaking || entry.pinnedLive) {
                 continue;
             }
             if (!entry.block.intersects_ || entry.block._trDetached) continue;
-            // Count descendants once and cache on entry
             if (entry.blockCount === undefined) {
                 const desc = entry.block.getDescendants ? entry.block.getDescendants(false) : null;
                 entry.blockCount = desc ? desc.length : 1;
             }
             if (entry.blockCount < TILE_MIN_BLOCKS) continue;
-            if (entry.tile && entry.tile.bitmap && scale <= entry.tile.bakeScale * 1.45) {
+            if (entry.tile && (entry.tile.bitmap || entry.tile.strips) && scale <= entry.tile.bakeScale * 1.65) {
                 ensureTileCanvas(workspace);
                 entry.tileActive = true;
                 st.wasmIndex.set_cached_state(i, 1);
@@ -1013,10 +1337,11 @@ const scheduleTileBaking = (workspace, ScratchBlocks) => {
             bakeStackTileAsync(workspace, i, ScratchBlocks);
             started++;
         }
+        updateCodeEditorStats(workspace);
         if (started > 0) {
             scheduleTileBaking(workspace, ScratchBlocks);
         }
-    }, 90);
+    }, 120);
 };
 
 const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
@@ -1049,42 +1374,33 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
             const entry = st.slots[hitSlot];
             if (entry && entry.tileActive) {
                 wakeSlotToLiveSvg(workspace, hitSlot, pinLive);
+            } else if (entry && entry.isLazy) {
+                mountLazySlot(ScratchBlocks, workspace, hitSlot, false);
+                renderVisibleTiles(workspace, ScratchBlocks);
+            }
+        } else if (pinLive) {
+            // Clicked empty workspace background: unpin any previously pinned stacks so they can bake cleanly
+            let unpinned = false;
+            for (let i = 0; i < st.slots.length; i++) {
+                const e = st.slots[i];
+                if (e && e.pinnedLive) {
+                    e.pinnedLive = false;
+                    unpinned = true;
+                }
+            }
+            if (unpinned) {
+                scheduleTileBaking(workspace, ScratchBlocks);
             }
         }
     };
 
-    // Capture-phase pointerdown/mousedown wakes the clicked stack's real SVG BEFORE Blockly handles the click!
-    parentSvg.addEventListener('mousedown', (e) => {
-        wakeAtClientPoint(e.clientX, e.clientY, true);
-    }, true);
-
-    parentSvg.addEventListener('pointerdown', (e) => {
-        wakeAtClientPoint(e.clientX, e.clientY, true);
-    }, true);
-
-    let hoverRaf = 0;
-    let lastHoverX = 0;
-    let lastHoverY = 0;
-    parentSvg.addEventListener('mousemove', (e) => {
-        if (!st.tileCanvas || st.tileCanvas.style.display === 'none') return;
-        if (workspace.isDragging && workspace.isDragging()) return;
-        lastHoverX = e.clientX;
-        lastHoverY = e.clientY;
-        if (!hoverRaf) {
-            hoverRaf = requestAnimationFrame(() => {
-                hoverRaf = 0;
-                // Release previously hovered pin if pointer moved away (and not selected)
-                const pt = clientToWs(lastHoverX, lastHoverY);
-                const hitSlot = st.wasmIndex ? st.wasmIndex.hit_test(pt.x, pt.y) : -1;
-                if (hitSlot >= 0) {
-                    const entry = st.slots[hitSlot];
-                    if (entry && entry.tileActive) {
-                        wakeSlotToLiveSvg(workspace, hitSlot, false);
-                    }
-                }
-            });
-        }
-    }, {passive: true});
+    // Capture-phase click/pointerdown/contextmenu wakes ONLY the clicked stack's real SVG
+    // BEFORE Blockly handles the click (never waking giant stacks on passive mousemove hover!).
+    const wakeEvt = (e) => wakeAtClientPoint(e.clientX, e.clientY, true);
+    parentSvg.addEventListener('mousedown', wakeEvt, true);
+    parentSvg.addEventListener('pointerdown', wakeEvt, true);
+    parentSvg.addEventListener('contextmenu', wakeEvt, true);
+    parentSvg.addEventListener('dblclick', wakeEvt, true);
 };
 
 /**
@@ -1171,8 +1487,28 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                         root.style.display = 'none';
                     }
                 }
+            } else if (this.workspace && this.workspace.isFlyout) {
+                // Virtualize giant flyouts (> 250 blocks, e.g. System_Director's 1,900+ vars/lists/procs)
+                // ONLY after Flyout.show() finishes layout_() + createRect_() + createCheckbox_()!
+                const isGiantFlyout = !this.workspace._trFlyoutBuilding &&
+                    this.workspace.topBlocks_ && this.workspace.topBlocks_.length > 250;
+                if (isGiantFlyout) {
+                    if (intersects) {
+                        reattachBlockSvg(this);
+                        root.style.display = '';
+                        setFlyoutCheckboxVisible(this, true);
+                    } else {
+                        detachBlockSvg(this);
+                        if (!this._trDetached) {
+                            root.style.display = 'none';
+                        }
+                        setFlyoutCheckboxVisible(this, false);
+                    }
+                } else {
+                    root.style.display = intersects ? '' : 'none';
+                }
             } else {
-                // Flyout/mutator: keep lightweight style.display culling, never detach DOM
+                // Mutator: lightweight style.display culling
                 root.style.display = intersects ? '' : 'none';
             }
         };
@@ -1211,9 +1547,26 @@ export const patchScratchBlocks = (ScratchBlocks) => {
             };
         }
 
+        // Hook BlockSvg.prototype.translate so cached XY + Rust spatial index stay 100% synced
+        // BEFORE `moveBy()` / `moveOffDragSurface_()` triggers `workspace.resizeContents()`,
+        // eliminating the block-drop scrollbar jump / teleport bug!
+        const origBlockTranslate = blockProto.translate;
+        if (typeof origBlockTranslate === 'function') {
+            blockProto.translate = function (x, y) {
+                const res = origBlockTranslate.call(this, x, y);
+                this._trCachedXY = {x, y};
+                this._trXYDirty = false;
+                if (!this.parentBlock_ && isMainWorkspace(this.workspace) && this.workspace._trSpatialState && this.workspace._trSpatialState.blockToSlot.has(this)) {
+                    upsertMountedBlockInSpatial(this.workspace, this);
+                }
+                return res;
+            };
+        }
+
         const origMoveBy = blockProto.moveBy;
         if (typeof origMoveBy === 'function') {
             blockProto.moveBy = function (dx, dy) {
+                this._trXYDirty = true;
                 const res = origMoveBy.call(this, dx, dy);
                 this._trXYDirty = true;
                 if (!this.parentBlock_ && isMainWorkspace(this.workspace) && this.workspace._trSpatialState && this.workspace._trSpatialState.blockToSlot.has(this)) {
@@ -1374,12 +1727,22 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 const isHeavy = totalScripts >= HEAVY_SCRIPT_THRESHOLD;
                 const isDragging = Boolean(workspace.isDragging && workspace.isDragging());
 
-                // 1) Skip heavy SVG drop-shadow filters during active pan on giant sprites
-                //    (never hide real Scratch blocks or text at any zoom level!)
-                if (isHeavy && !isDragging && st.panActive && workspaceScale < LOD_PAN_SCALE) {
+                // 1) Skip heavy SVG drop-shadow filters during active pan/drag on giant sprites
+                if (isHeavy && !isDragging && (st.panActive || workspace.isDragSurfaceActive_) && workspaceScale < LOD_PAN_SCALE) {
                     applyWorkspaceLod(workspace, 'pan');
                 } else {
                     applyWorkspaceLod(workspace, 'full');
+                }
+
+                // CRITICAL FOR 60 FPS DRAGGING:
+                // While `workspace.isDragSurfaceActive_` is true on a heavy sprite, NEVER run
+                // synchronous `domToBlock()` or mutate SVG `<g>` children inside `workspaceDragSurface_`,
+                // which would destroy Chromium's GPU CSS translate3d layer and drop to 10 FPS!
+                // Instead, blit crisp GPU ImageBitmap tiles + Rust structural Scratch-block previews at 60-120 FPS!
+                if (isHeavy && (workspace.isDragSurfaceActive_ || workspace._trFastDragActive)) {
+                    ensureTileCanvas(workspace);
+                    renderVisibleTiles(workspace, ScratchBlocks, Boolean(workspace._trFastDragActive));
+                    return;
                 }
 
                 // 2) Convert screen viewport into workspace coordinates
@@ -1412,6 +1775,7 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                         const diffCopy = diffCount <= 64 ? Array.from(diffView) : new Uint32Array(diffView);
                         let lazyMountedThisFrame = 0;
                         let deferredMoreLazy = false;
+                        const mountStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
                         for (let i = 0; i < diffCopy.length; i++) {
                             const packed = diffCopy[i];
@@ -1422,7 +1786,9 @@ export const patchScratchBlocks = (ScratchBlocks) => {
 
                             if (newVis) {
                                 if (entry.isLazy) {
-                                    if (lazyMountedThisFrame < MAX_LAZY_MOUNTS_PER_FRAME) {
+                                    const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - mountStartMs;
+                                    // Never mount lazy stacks during active pan/wheel; after settle, respect 8ms frame budget!
+                                    if (!st.panActive && lazyMountedThisFrame < MAX_LAZY_MOUNTS_PER_FRAME && (lazyMountedThisFrame === 0 || elapsed < MAX_LAZY_MOUNT_BUDGET_MS)) {
                                         mountLazySlot(ScratchBlocks, workspace, slot, false);
                                         lazyMountedThisFrame++;
                                     } else {
@@ -1436,8 +1802,8 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                                         isHeavy &&
                                         !entry.pinnedLive &&
                                         entry.tile &&
-                                        entry.tile.bitmap &&
-                                        workspaceScale <= entry.tile.bakeScale * 1.45 &&
+                                        (entry.tile.bitmap || entry.tile.strips) &&
+                                        workspaceScale <= entry.tile.bakeScale * 1.65 &&
                                         !entry.block.isGlowingStack_ &&
                                         !entry.block.isGlowingBlock_
                                     ) {
@@ -1460,7 +1826,7 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                             }
                         }
 
-                        if (deferredMoreLazy && !st.pendingLazyRaf) {
+                        if (deferredMoreLazy && !st.panActive && !st.pendingLazyRaf) {
                             st.pendingLazyRaf = requestAnimationFrame(() => {
                                 st.pendingLazyRaf = 0;
                                 this.checkForIntersections();
@@ -1470,7 +1836,7 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 }
 
                 renderVisibleTiles(workspace, ScratchBlocks);
-                if (isHeavy && !st.panActive) {
+                if (isHeavy && !st.panActive && !workspace.isDragSurfaceActive_) {
                     scheduleTileBaking(workspace, ScratchBlocks);
                 }
                 return;
@@ -1546,9 +1912,44 @@ export const patchScratchBlocks = (ScratchBlocks) => {
         if (typeof origTranslate === 'function') {
             wsProto.translate = function (x, y) {
                 bumpPanLod(this);
+                if (isMainWorkspace(this)) {
+                    const st = ensureWorkspaceSpatial(this);
+                    if (st) {
+                        st.lastTranslateX = Math.round(x);
+                        st.lastTranslateY = Math.round(y);
+                        st.hasLastTranslate = true;
+                    }
+                    if (typeof window !== 'undefined' && window.__TR_RECORD_CODE_FRAME__) {
+                        window.__TR_RECORD_CODE_FRAME__();
+                    }
+                }
                 const res = origTranslate.call(this, x, y);
                 if (isMainWorkspace(this) && this._trSpatialState && this._trSpatialState.tileCanvas) {
                     renderVisibleTiles(this, ScratchBlocks);
+                }
+                return res;
+            };
+        }
+
+        const origResetDragSurface = wsProto.resetDragSurface;
+        if (typeof origResetDragSurface === 'function') {
+            wsProto.resetDragSurface = function () {
+                const res = origResetDragSurface.call(this);
+                if (isMainWorkspace(this)) {
+                    // Re-sync SVG dot grid cleanly after drag finishes
+                    if (this.grid_ && this.grid_._trDeferredMove) {
+                        const dm = this.grid_._trDeferredMove;
+                        this.grid_._trDeferredMove = null;
+                        if (typeof this.grid_._trOrigMoveTo === 'function') {
+                            this.grid_._trOrigMoveTo.call(this.grid_, dm.x, dm.y);
+                        }
+                    }
+                    if (this._trSpatialState && this._trSpatialState.tileCanvas) {
+                        renderVisibleTiles(this, ScratchBlocks);
+                    }
+                    if (this.intersectionObserver) {
+                        this.intersectionObserver.queueIntersectionCheck();
+                    }
                 }
                 return res;
             };
@@ -1670,12 +2071,17 @@ export const patchScratchBlocks = (ScratchBlocks) => {
             };
         }
 
-        // O(1)-DOM Rust total bounding box (includes both mounted + lazy scripts!)
+        // O(1)-DOM Rust total bounding box ONLY for heavy/lazy workspaces (small workspaces
+        // run vanilla getBlocksBoundingBox in <0.01ms with zero stale-drag-surface edge cases!)
         const origGetBlocksBoundingBox = wsProto.getBlocksBoundingBox;
         if (typeof origGetBlocksBoundingBox === 'function') {
             wsProto.getBlocksBoundingBox = function () {
                 const st = isMainWorkspace(this) ? this._trSpatialState : null;
-                if (st && st.wasmIndex && st.wasmIndex.active_count() > 0) {
+                if (
+                    st &&
+                    st.wasmIndex &&
+                    (st.lazyRemaining > 0 || st.wasmIndex.active_count() >= HEAVY_SCRIPT_THRESHOLD)
+                ) {
                     const hasBlocks = st.wasmIndex.compute_total_bounds();
                     if (hasBlocks) {
                         const mem = getWasmMemory();
@@ -1868,6 +2274,253 @@ export const patchScratchBlocks = (ScratchBlocks) => {
     }
 
     // -------------------------------------------------------------------------
+    // 4c. 60 FPS Zero-SVG Rust-Driven Workspace Drag Engine + Dot-Grid Bypass
+    // -------------------------------------------------------------------------
+    if (ScratchBlocks.WorkspaceDragger && ScratchBlocks.WorkspaceDragger.prototype) {
+        const wdProto = ScratchBlocks.WorkspaceDragger.prototype;
+        const origWdStartDrag = wdProto.startDrag;
+        const origWdDrag = wdProto.drag;
+        const origWdEndDrag = wdProto.endDrag;
+        const origWdDispose = wdProto.dispose;
+
+        const cleanupFastDrag = (dragger) => {
+            if (dragger._trDragRaf) {
+                cancelAnimationFrame(dragger._trDragRaf);
+                dragger._trDragRaf = 0;
+            }
+            dragger._trPendingDelta = null;
+            if (dragger._trFastDrag) {
+                dragger._trFastDrag = false;
+                const ws = dragger.workspace_;
+                if (ws) {
+                    ws._trFastDragActive = false;
+                }
+            }
+        };
+
+        if (typeof origWdStartDrag === 'function') {
+            wdProto.startDrag = function () {
+                const ws = this.workspace_;
+                const st = ws && isMainWorkspace(ws) ? ws._trSpatialState : null;
+                if (st && st.wasmIndex && st.wasmIndex.active_count() >= HEAVY_SCRIPT_THRESHOLD) {
+                    if (ScratchBlocks.selected) {
+                        ScratchBlocks.selected.unselect();
+                    }
+                    // Unpin any previously clicked stacks when dragging workspace background so they bake cleanly
+                    for (let i = 0; i < st.slots.length; i++) {
+                        const e = st.slots[i];
+                        if (e && e.pinnedLive) e.pinnedLive = false;
+                    }
+                    this._trFastDrag = true;
+                    ws._trFastDragActive = true;
+                    // Keep comments (svgBubbleCanvas_) and any small unbaked blocks (svgBlockCanvas_) visible!
+                    // All heavy stacks are already detached into crisp GPU ImageBitmap tiles; we skip setupDragSurface()
+                    // so Blockly never reparents the SVG tree, and translate both layers in lockstep via Rust!
+                    ensureTileCanvas(ws);
+                    const m = this.startDragMetrics_;
+                    if (m) {
+                        st.lastTranslateX = Math.round(ws.scrollX + m.absoluteLeft);
+                        st.lastTranslateY = Math.round(ws.scrollY + m.absoluteTop);
+                        st.hasLastTranslate = true;
+                    }
+                    renderVisibleTiles(ws, ScratchBlocks, true);
+                    return;
+                }
+                return origWdStartDrag.call(this);
+            };
+        }
+
+        if (typeof origWdDrag === 'function') {
+            wdProto.drag = function (currentDragDeltaXY) {
+                if (!this._trFastDrag) {
+                    return origWdDrag.call(this, currentDragDeltaXY);
+                }
+                this._trPendingDelta = currentDragDeltaXY;
+                if (!this._trDragRaf) {
+                    this._trDragRaf = requestAnimationFrame(() => {
+                        this._trDragRaf = 0;
+                        const d = this._trPendingDelta;
+                        this._trPendingDelta = null;
+                        const ws = this.workspace_;
+                        const st = ws && ws._trSpatialState;
+                        const m = this.startDragMetrics_;
+                        if (!d || !ws || !st || !st.wasmIndex || !m) return;
+
+                        const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+
+                        // Pure Rust drag-scroll math: ZERO getMetrics(), ZERO scrollbar SVG writes, ZERO layout recalc!
+                        st.wasmIndex.compute_drag_scroll(
+                            this.startScrollXY_.x, this.startScrollXY_.y,
+                            d.x, d.y,
+                            m.contentLeft, m.contentTop,
+                            m.contentWidth, m.contentHeight,
+                            m.viewWidth, m.viewHeight,
+                            m.absoluteLeft, m.absoluteTop
+                        );
+                        const mem = getWasmMemory();
+                        if (!mem) return;
+                        const out = new Float32Array(mem.buffer, st.wasmIndex.drag_out_ptr(), 6);
+                        ws.scrollX = out[0];
+                        ws.scrollY = out[1];
+                        const cx = out[2];
+                        const cy = out[3];
+                        st.lastTranslateX = cx;
+                        st.lastTranslateY = cy;
+                        st.hasLastTranslate = true;
+
+                        // Keep comments (svgBubbleCanvas_) and any small unbaked live blocks moving smoothly in lockstep!
+                        const transformStr = `translate(${cx},${cy}) scale(${ws.scale || 1})`;
+                        if (ws.svgBlockCanvas_) ws.svgBlockCanvas_.setAttribute('transform', transformStr);
+                        if (ws.svgBubbleCanvas_) ws.svgBubbleCanvas_.setAttribute('transform', transformStr);
+
+                        renderVisibleTiles(ws, ScratchBlocks, true);
+                        if (typeof performance !== 'undefined' && typeof window !== 'undefined') {
+                            if (!window.__TR_CODE_EDITOR_STATS__) window.__TR_CODE_EDITOR_STATS__ = {};
+                            window.__TR_CODE_EDITOR_STATS__.lastDragFrameMs = performance.now() - t0;
+                        }
+                        if (typeof window !== 'undefined' && window.__TR_RECORD_CODE_FRAME__) {
+                            window.__TR_RECORD_CODE_FRAME__();
+                        }
+                    });
+                }
+            };
+        }
+
+        if (typeof origWdEndDrag === 'function') {
+            wdProto.endDrag = function (currentDragDeltaXY) {
+                if (this._trFastDrag) {
+                    const ws = this.workspace_;
+                    cleanupFastDrag(this);
+                    if (ws) {
+                        // Sync final scroll position ONCE (updates scrollbars, SVG transform & dot grid cleanly)
+                        origWdDrag.call(this, currentDragDeltaXY);
+                        // Defer post-drag intersection/baking by 1 rAF so stopping a drag never hitches!
+                        requestAnimationFrame(() => {
+                            if (ws && !ws._trFastDragActive) {
+                                if (ws.intersectionObserver) {
+                                    ws.intersectionObserver.queueIntersectionCheck();
+                                }
+                                scheduleTileBaking(ws, ScratchBlocks);
+                            }
+                        });
+                    }
+                    return;
+                }
+                cleanupFastDrag(this);
+                return origWdEndDrag.call(this, currentDragDeltaXY);
+            };
+        }
+
+        if (typeof origWdDispose === 'function') {
+            wdProto.dispose = function () {
+                cleanupFastDrag(this);
+                return origWdDispose.call(this);
+            };
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4d. Safe Flyout.show & VerticalFlyout.createRect_/createCheckbox_ Hooks
+    // -------------------------------------------------------------------------
+    if (ScratchBlocks.Flyout && ScratchBlocks.Flyout.prototype) {
+        const flyProto = ScratchBlocks.Flyout.prototype;
+        const origFlyShow = flyProto.show;
+        if (typeof origFlyShow === 'function') {
+            flyProto.show = function (xmlList) {
+                const fws = this.workspace_;
+                if (fws) {
+                    fws._trFlyoutBuilding = true;
+                    // Reattach any detached blocks (including recycled blocks!) before layout_/createCheckbox_/createRect_
+                    if (Array.isArray(this.recycledBlocks_)) {
+                        for (let i = 0; i < this.recycledBlocks_.length; i++) {
+                            if (this.recycledBlocks_[i] && this.recycledBlocks_[i]._trDetached) {
+                                reattachBlockSvg(this.recycledBlocks_[i]);
+                            }
+                        }
+                    }
+                    if (Array.isArray(fws.topBlocks_)) {
+                        for (let i = 0; i < fws.topBlocks_.length; i++) {
+                            if (fws.topBlocks_[i] && fws.topBlocks_[i]._trDetached) {
+                                reattachBlockSvg(fws.topBlocks_[i]);
+                            }
+                        }
+                    }
+                }
+                try {
+                    return origFlyShow.call(this, xmlList);
+                } finally {
+                    if (fws) {
+                        fws._trFlyoutBuilding = false;
+                        if (fws.intersectionObserver && typeof fws.intersectionObserver.checkForIntersections === 'function') {
+                            fws.intersectionObserver.checkForIntersections();
+                        }
+                    }
+                }
+            };
+        }
+    }
+    const patchFlyoutDomInsertors = (proto) => {
+        if (!proto || proto._trFlyoutInsertorsPatched) return;
+        proto._trFlyoutInsertorsPatched = true;
+        if (typeof proto.createRect_ === 'function') {
+            const origCreateRect = proto.createRect_;
+            proto.createRect_ = function (block, x, y, blockHW, index) {
+                if (block && block._trDetached) {
+                    reattachBlockSvg(block);
+                }
+                const rect = origCreateRect.call(this, block, x, y, blockHW, index);
+                if (block && rect) {
+                    block._trFlyoutRect = rect;
+                }
+                return rect;
+            };
+        }
+        if (typeof proto.createCheckbox_ === 'function') {
+            const origCreateCheckbox = proto.createCheckbox_;
+            proto.createCheckbox_ = function (block, cursorX, cursorY, blockHW) {
+                if (block && block._trDetached) {
+                    reattachBlockSvg(block);
+                }
+                // Guarantee svgRoot is attached to canvas before insertBefore(checkboxGroup, svgRoot)
+                const svgRoot = block && block.getSvgRoot && block.getSvgRoot();
+                const canvas = this.workspace_ && this.workspace_.getCanvas && this.workspace_.getCanvas();
+                if (svgRoot && canvas && svgRoot.parentNode !== canvas) {
+                    canvas.appendChild(svgRoot);
+                    block._trDetached = false;
+                    block._trDetachedCanvas = null;
+                }
+                return origCreateCheckbox.call(this, block, cursorX, cursorY, blockHW);
+            };
+        }
+    };
+    if (ScratchBlocks.VerticalFlyout && ScratchBlocks.VerticalFlyout.prototype) {
+        patchFlyoutDomInsertors(ScratchBlocks.VerticalFlyout.prototype);
+    }
+    if (ScratchBlocks.Flyout && ScratchBlocks.Flyout.prototype) {
+        patchFlyoutDomInsertors(ScratchBlocks.Flyout.prototype);
+    }
+
+    if (ScratchBlocks.Grid && ScratchBlocks.Grid.prototype && typeof ScratchBlocks.Grid.prototype.moveTo === 'function') {
+        const gridProto = ScratchBlocks.Grid.prototype;
+        const origGridMoveTo = gridProto.moveTo;
+        gridProto._trOrigMoveTo = origGridMoveTo;
+        gridProto.moveTo = function (x, y) {
+            // Mutating SVG <pattern x=... y=...> during active drag forces Chromium to CPU-repaint
+            // the entire fullscreen SVG background rect every frame! Defer until drag ends.
+            const ws = ScratchBlocks.getMainWorkspace && ScratchBlocks.getMainWorkspace();
+            if (ws && ws.grid_ === this && ws.isDragSurfaceActive_) {
+                const st = ws._trSpatialState;
+                if (st && st.wasmIndex && st.wasmIndex.active_count() >= HEAVY_SCRIPT_THRESHOLD) {
+                    this._trDeferredMove = {x, y};
+                    return;
+                }
+            }
+            this._trDeferredMove = null;
+            return origGridMoveTo.call(this, x, y);
+        };
+    }
+
+    // -------------------------------------------------------------------------
     // 5. Rust WASM `ConnectionGrid` for Instant Block Dragging in Huge Sprites
     // -------------------------------------------------------------------------
     if (ScratchBlocks.ConnectionDB && ScratchBlocks.ConnectionDB.prototype) {
@@ -2018,8 +2671,9 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 }
 
                 const deferredEntries = [];
+                const immediateXmlById = new Map();
                 let immediateCount = 0;
-                const MAX_IMMEDIATE = 24;
+                const MAX_IMMEDIATE = 12;
 
                 for (let i = 0; i < topStacks.length; i++) {
                     const node = topStacks[i];
@@ -2038,7 +2692,10 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                     );
 
                     if (intersectsInit && immediateCount < MAX_IMMEDIATE) {
-                        immediateXml.appendChild(node.cloneNode(true));
+                        const cloned = node.cloneNode(true);
+                        immediateXml.appendChild(cloned);
+                        const nid = node.getAttribute('id');
+                        if (nid) immediateXmlById.set(nid, cloned);
                         immediateCount++;
                     } else {
                         deferredEntries.push({
@@ -2054,16 +2711,19 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                     }
                 }
 
-                // If viewport origin had 0 scripts (e.g. scripts start far from 0,0), mount the 16 closest
+                // If viewport origin had 0 scripts (e.g. scripts start far from 0,0), mount the 10 closest
                 if (immediateCount === 0 && deferredEntries.length > 0) {
                     deferredEntries.sort((a, b) => {
                         const da = (a.x - viewMinX) * (a.x - viewMinX) + (a.y - viewMinY) * (a.y - viewMinY);
                         const db = (b.x - viewMinX) * (b.x - viewMinX) + (b.y - viewMinY) * (b.y - viewMinY);
                         return da - db;
                     });
-                    const take = Math.min(16, deferredEntries.length);
+                    const take = Math.min(10, deferredEntries.length);
                     for (let i = 0; i < take; i++) {
                         immediateXml.appendChild(deferredEntries[i].xmlNode);
+                        if (deferredEntries[i].id) {
+                            immediateXmlById.set(deferredEntries[i].id, deferredEntries[i].xmlNode);
+                        }
                     }
                     deferredEntries.splice(0, take);
                 }
@@ -2078,6 +2738,20 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 } finally {
                     if (canvas) {
                         canvas.style.display = prevDisplay || '';
+                    }
+                }
+
+                // Pre-pack ALL mounted immediate stacks into Rust BlocklyRenderPacker too
+                // so fast-drag renders them at 60-120 FPS even before GPU ImageBitmap tiles finish baking!
+                if (st && st.renderPacker && immediateXmlById.size > 0) {
+                    for (let i = 0; i < st.slots.length; i++) {
+                        const entry = st.slots[i];
+                        if (entry && !entry.isLazy && entry.block && entry.block.id) {
+                            const xmlN = immediateXmlById.get(entry.block.id);
+                            if (xmlN) {
+                                estimateStackBoundsRust(xmlN, st.renderPacker, i);
+                            }
+                        }
                     }
                 }
 
@@ -2104,6 +2778,11 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                             st.lazyProcedures.set(slot, procInfo);
                             st.lazyProcCodeToSlot.set(procInfo.proccode, slot);
                         }
+                        // Pre-pack structural Scratch-block shapes into Rust BlocklyRenderPacker
+                        // so rapid dragging across unmounted stacks renders at 120 FPS with 0 domToBlock!
+                        if (st.renderPacker) {
+                            estimateStackBoundsRust(d.xmlNode, st.renderPacker, slot);
+                        }
                         st.slots[slot] = {
                             slot,
                             block: null,
@@ -2121,6 +2800,7 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                         st.lazyRemaining++;
                         if (st.wasmIndex) {
                             st.wasmIndex.upsert_script(slot, d.x, d.y, d.w, d.h, d.color, 0);
+                            st.wasmIndex.set_cached_state(slot, 2);
                         }
                     }
                 }

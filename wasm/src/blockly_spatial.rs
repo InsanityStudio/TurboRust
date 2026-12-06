@@ -23,6 +23,8 @@ pub struct BlocklySpatialIndex {
     rects_out: Vec<f32>,
     /// Cached workspace total bounding box: `[min_x, min_y, max_x, max_y]`
     total_bounds: [f32; 4],
+    /// Output drag-scroll state: `[scroll_x, scroll_y, canvas_x, canvas_y, sb_x, sb_y]`
+    drag_out: [f32; 6],
     total_bounds_valid: bool,
     active_count: u32,
 }
@@ -43,6 +45,7 @@ impl BlocklySpatialIndex {
             diff_out: Vec::with_capacity(256),
             rects_out: Vec::with_capacity(256 * 5),
             total_bounds: [0.0; 4],
+            drag_out: [0.0; 6],
             total_bounds_valid: false,
             active_count: 0,
         }
@@ -130,8 +133,44 @@ impl BlocklySpatialIndex {
     pub fn set_cached_state(&mut self, slot: u32, is_cached: u8) {
         let idx = slot as usize;
         if idx < self.cached.len() {
-            self.cached[idx] = if is_cached != 0 { 1 } else { 0 };
+            // 0 = live SVG, 1 = crisp GPU ImageBitmap tile(s), 2 = unmounted lazy Rust preview
+            self.cached[idx] = is_cached;
         }
+    }
+
+    /// Packs screen-space blit quads `[sx, sy, sw, sh, f32::from_bits(slot)]` for all
+    /// visible active scripts whose `cached == target_state` (`1` = GPU tiles, `2` = lazy Rust preview).
+    pub fn pack_visible_by_state(
+        &mut self,
+        target_state: u8,
+        canvas_x: f32,
+        canvas_y: f32,
+        scale: f32,
+        view_w: f32,
+        view_h: f32,
+    ) -> u32 {
+        self.rects_out.clear();
+        let len = self.active.len();
+        let mut count = 0u32;
+        for i in 0..len {
+            if self.active[i] == 0 || self.cached[i] != target_state {
+                continue;
+            }
+            let sx = canvas_x + self.x[i] * scale;
+            let sy = canvas_y + self.y[i] * scale;
+            let sw = self.w[i] * scale;
+            let sh = self.h[i] * scale;
+            if sx + sw < 0.0 || sy + sh < 0.0 || sx > view_w || sy > view_h {
+                continue;
+            }
+            self.rects_out.push(sx);
+            self.rects_out.push(sy);
+            self.rects_out.push(sw);
+            self.rects_out.push(sh);
+            self.rects_out.push(f32::from_bits(i as u32));
+            count += 1;
+        }
+        count
     }
 
     /// Exact workspace-space point hit-test against all active scripts.
@@ -332,6 +371,143 @@ impl BlocklySpatialIndex {
 
     pub fn rects_ptr(&self) -> u32 {
         self.rects_out.as_ptr() as u32
+    }
+
+    /// Packs screen-space quads `[sx, sy, sw, sh, f32::from_bits(slot)]` for ALL visible
+    /// active scripts that do NOT currently have a ready GPU bitmap tile (`cached != 1`),
+    /// i.e. both unmounted lazy scripts (`cached == 2`) and live-SVG scripts (`cached == 0`).
+    /// Used during zero-SVG fast workspace dragging so 100% of visible scripts render on GPU canvas.
+    pub fn pack_visible_unbaked(
+        &mut self,
+        canvas_x: f32,
+        canvas_y: f32,
+        scale: f32,
+        view_w: f32,
+        view_h: f32,
+    ) -> u32 {
+        self.rects_out.clear();
+        let len = self.active.len();
+        let mut count = 0u32;
+        for i in 0..len {
+            if self.active[i] == 0 || self.cached[i] == 1 {
+                continue;
+            }
+            let sx = canvas_x + self.x[i] * scale;
+            let sy = canvas_y + self.y[i] * scale;
+            let sw = self.w[i] * scale;
+            let sh = self.h[i] * scale;
+            if sx + sw < 0.0 || sy + sh < 0.0 || sx > view_w || sy > view_h {
+                continue;
+            }
+            self.rects_out.push(sx);
+            self.rects_out.push(sy);
+            self.rects_out.push(sw);
+            self.rects_out.push(sh);
+            self.rects_out.push(f32::from_bits(i as u32));
+            count += 1;
+        }
+        count
+    }
+
+    /// Computes clamped workspace drag scroll coordinates in Rust without DOM reads or JS allocations.
+    /// Writes `[scroll_x, scroll_y, canvas_x, canvas_y, sb_x, sb_y]` to `drag_out`.
+    pub fn compute_drag_scroll(
+        &mut self,
+        start_scroll_x: f32,
+        start_scroll_y: f32,
+        dx: f32,
+        dy: f32,
+        content_left: f32,
+        content_top: f32,
+        content_width: f32,
+        content_height: f32,
+        view_width: f32,
+        view_height: f32,
+        abs_left: f32,
+        abs_top: f32,
+    ) {
+        let mut x = (start_scroll_x + dx).min(-content_left);
+        let mut y = (start_scroll_y + dy).min(-content_top);
+        let min_x = view_width - content_left - content_width;
+        let min_y = view_height - content_top - content_height;
+        if x < min_x { x = min_x; }
+        if y < min_y { y = min_y; }
+        let sb_x = -x - content_left;
+        let sb_y = -y - content_top;
+        let canvas_x = (x + abs_left).round();
+        let canvas_y = (y + abs_top).round();
+        self.drag_out[0] = x;
+        self.drag_out[1] = y;
+        self.drag_out[2] = canvas_x;
+        self.drag_out[3] = canvas_y;
+        self.drag_out[4] = sb_x;
+        self.drag_out[5] = sb_y;
+    }
+
+    pub fn drag_out_ptr(&self) -> u32 {
+        self.drag_out.as_ptr() as u32
+    }
+
+    /// Picks up to `max_count` visible unbaked (`cached == 0`) active slots intersecting the
+    /// viewport, ordered by largest bounding area first so the heaviest on-screen stacks
+    /// (e.g. `define game tick`, `when I start as a clone`) bake into GPU tiles immediately.
+    /// Writes chosen slot IDs into `diff_out` and returns the count.
+    pub fn pick_next_bake_slots(
+        &mut self,
+        view_min_x: f32,
+        view_min_y: f32,
+        view_max_x: f32,
+        view_max_y: f32,
+        max_count: u32,
+    ) -> u32 {
+        self.diff_out.clear();
+        let cap = (max_count as usize).min(16);
+        if cap == 0 {
+            return 0;
+        }
+        let mut best_slots = [0u32; 16];
+        let mut best_areas = [-1.0f32; 16];
+        let mut found = 0usize;
+
+        let len = self.active.len();
+        for i in 0..len {
+            if self.active[i] == 0 || self.cached[i] != 0 || self.visible[i] == 0 {
+                continue;
+            }
+            let bx = self.x[i];
+            let by = self.y[i];
+            let bw = self.w[i];
+            let bh = self.h[i];
+            if by > view_max_y || bx > view_max_x || bx + bw < view_min_x || by + bh < view_min_y {
+                continue;
+            }
+            let area = bw * bh;
+            if found < cap {
+                best_slots[found] = i as u32;
+                best_areas[found] = area;
+                found += 1;
+                // Keep sorted descending by area
+                let mut k = found - 1;
+                while k > 0 && best_areas[k] > best_areas[k - 1] {
+                    best_areas.swap(k, k - 1);
+                    best_slots.swap(k, k - 1);
+                    k -= 1;
+                }
+            } else if area > best_areas[cap - 1] {
+                best_slots[cap - 1] = i as u32;
+                best_areas[cap - 1] = area;
+                let mut k = cap - 1;
+                while k > 0 && best_areas[k] > best_areas[k - 1] {
+                    best_areas.swap(k, k - 1);
+                    best_slots.swap(k, k - 1);
+                    k -= 1;
+                }
+            }
+        }
+        for i in 0..found {
+            self.diff_out.push(best_slots[i]);
+        }
+        found as u32
     }
 }
 

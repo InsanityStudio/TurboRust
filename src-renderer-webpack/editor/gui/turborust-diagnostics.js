@@ -242,7 +242,7 @@ export const attachVmDiagnostics = (vm) => {
         };
     }
 
-    // Track per-tick breakdown (sequencer vs WebGL renderer) for Watchdog freeze diagnostics
+    // Track per-tick breakdown (sequencer vs WebGL renderer) for Watchdog & Frame Profiler diagnostics
     let stepThreadsMs = 0;
     let drawMs = 0;
     if (seq && typeof seq.stepThreads === 'function') {
@@ -276,6 +276,11 @@ export const attachVmDiagnostics = (vm) => {
             const res = origStep(...args);
             const dt = performance.now() - t0;
             lastStepMs = dt;
+            if (typeof window !== 'undefined') {
+                if (!window.__TR_FRAME_PROFILER__) window.__TR_FRAME_PROFILER__ = {};
+                window.__TR_FRAME_PROFILER__.lastVmMs = stepThreadsMs;
+                window.__TR_FRAME_PROFILER__.lastRenderMs = drawMs;
+            }
             if (dt > maxStepMs) maxStepMs = dt;
 
             const now = performance.now();
@@ -345,15 +350,108 @@ export const getDiagnosticsSnapshot = (vm) => {
     };
 };
 
+export const getFrameProfilerSnapshot = () => {
+    const p = (typeof window !== 'undefined' && window.__TR_FRAME_PROFILER__) || {};
+    const c = (typeof window !== 'undefined' && window.__TR_CODE_EDITOR_STATS__) || {};
+    const uiFps = p.uiFps || 0;
+    const avgFrameMs = +(p.avgFrameMs || 0).toFixed(1);
+    const p95FrameMs = +(p.p95FrameMs || 0).toFixed(1);
+    const worstFrameMs = +(p.worstFrameMs || 0).toFixed(1);
+    const longTaskCount = p.longTaskCount || 0;
+    const lastLongTaskMs = +(p.lastLongTaskMs || 0).toFixed(1);
+    const recentLongTasks = Array.isArray(p.recentLongTasks) ? p.recentLongTasks.slice(-5) : [];
+    const mouseEventsPerSec = p.mouseEventsPerSec || 0;
+    const maxMouseGapMs = +(p.maxMouseGapMs || 0).toFixed(1);
+    const domMutationsPerSec = p.domMutationsPerSec || 0;
+    const lastVmMs = +(p.lastVmMs || 0).toFixed(1);
+    const lastRenderMs = +(p.lastRenderMs || 0).toFixed(1);
+    const lastTileDrawMs = +(c.lastTileDrawMs || 0).toFixed(2);
+    const lastDragFrameMs = +(c.lastDragFrameMs || 0).toFixed(2);
+    const bakedStacks = c.bakedStacks || 0;
+    const liveSvgStacks = c.liveSvgStacks || 0;
+    const lazyStacks = c.lazyStacks || 0;
+    const bakingInFlight = c.bakingInFlight || 0;
+    const svgDomNodes = c.svgDomNodes || 0;
+    const mainSvgTotalNodes = c.mainSvgTotalNodes || 0;
+    const flyoutDomNodes = c.flyoutDomNodes || 0;
+    const docTotalNodes = c.docTotalNodes || 0;
+    const tileCanvasSize = c.tileCanvasSize || 'none';
+    const scale = c.scale || 1;
+    const unbakedDetails = Array.isArray(c.unbakedDetails) ? c.unbakedDetails : [];
+    const totalScripts = c.totalScripts || 0;
+
+    let bottleneck = `Healthy (${uiFps || currentFps} FPS)`;
+    if (flyoutDomNodes > 2000) {
+        bottleneck = `Flyout Palette SVG DOM (${flyoutDomNodes} nodes) — SVG hit-test/recalc`;
+    } else if (svgDomNodes > 1200 && liveSvgStacks > 0) {
+        bottleneck = `Live SVG DOM (${svgDomNodes} nodes in ${liveSvgStacks} unbaked stacks) — SVG hit-test/raster`;
+    } else if (lastVmMs >= 16) {
+        bottleneck = `VM Script Execution (${lastVmMs} ms/tick)`;
+    } else if (lastRenderMs >= 12) {
+        bottleneck = `Stage WebGL Render (${lastRenderMs} ms/frame)`;
+    } else if (lastDragFrameMs >= 12 || lastTileDrawMs >= 12) {
+        bottleneck = `Code Editor Canvas Tile Draw (${Math.max(lastDragFrameMs, lastTileDrawMs)} ms)`;
+    } else if (bakingInFlight > 0 && worstFrameMs > 35) {
+        bottleneck = `Tile Baking in progress (${bakingInFlight} active)`;
+    } else if (uiFps > 0 && uiFps < 30 && worstFrameMs > 35) {
+        bottleneck = `Browser Paint / Compositor / Input Hit-Test (avg ${avgFrameMs} ms, p95 ${p95FrameMs} ms, max ${worstFrameMs} ms)`;
+    }
+
+    return {
+        uiFps,
+        avgFrameMs,
+        p95FrameMs,
+        worstFrameMs,
+        longTaskCount,
+        lastLongTaskMs,
+        recentLongTasks,
+        mouseEventsPerSec,
+        maxMouseGapMs,
+        domMutationsPerSec,
+        lastVmMs,
+        lastRenderMs,
+        lastTileDrawMs,
+        lastDragFrameMs,
+        bakedStacks,
+        liveSvgStacks,
+        lazyStacks,
+        bakingInFlight,
+        svgDomNodes,
+        mainSvgTotalNodes,
+        flyoutDomNodes,
+        docTotalNodes,
+        tileCanvasSize,
+        scale,
+        unbakedDetails,
+        totalScripts,
+        bottleneck
+    };
+};
+
 export const formatDiagnosticsReport = (vm) => {
     const snap = getDiagnosticsSnapshot(vm);
+    const prof = getFrameProfilerSnapshot();
     const lines = [
         '=== TurboRust Diagnostics Report ===',
         `Time: ${new Date().toISOString()}`,
         `Native Core: ${snap.nativeReady} | WASM Ready: ${snap.wasmReady}`,
-        `FPS: ${snap.fps} | Last Tick: ${snap.lastStepMs} ms | Max Tick: ${snap.maxStepMs} ms`,
+        `FPS: ${snap.fps} | UI FPS: ${prof.uiFps} | Last Tick: ${snap.lastStepMs} ms | Max Tick: ${snap.maxStepMs} ms`,
         `Threads: ${snap.activeThreads.length} | Clones: ${snap.cloneCount} | Drawables: ${snap.drawableCount} | Heap: ${snap.heapMB ?? 'N/A'} MB`,
         `WASM JIT Procs: ${snap.jitCompiledCount} (${snap.jitErrorCount} fallbacks) | Lazy Skins: ${snap.lazyHydratedCount}/${snap.lazyTotalCount}`,
+        '',
+        '--- Frame Profiler (Deep) ---',
+        `Top Bottleneck: ${prof.bottleneck}`,
+        `UI Frame: avg ${prof.avgFrameMs} ms | p95 ${prof.p95FrameMs} ms | worst ${prof.worstFrameMs} ms | Long Tasks (>50ms): ${prof.longTaskCount} (last ${prof.lastLongTaskMs} ms)`,
+        `Input / DOM: Mouse=${prof.mouseEventsPerSec}/s (max mouse->rAF gap ${prof.maxMouseGapMs} ms) | DOM Mutations=${prof.domMutationsPerSec}/s`,
+        `Breakdown: VM=${prof.lastVmMs} ms | Stage WebGL=${prof.lastRenderMs} ms | Code Tile Draw=${prof.lastTileDrawMs} ms | Drag Frame=${prof.lastDragFrameMs} ms | TileCanvas=${prof.tileCanvasSize} @ ${prof.scale}x`,
+        `Code Editor: Total=${prof.totalScripts} | Baked GPU=${prof.bakedStacks} | Live SVG=${prof.liveSvgStacks} | Lazy=${prof.lazyStacks} | Baking=${prof.bakingInFlight}`,
+        `DOM Nodes: Document=${prof.docTotalNodes} | MainBlocklySVG=${prof.mainSvgTotalNodes} | MainBlockCanvas=${prof.svgDomNodes} | Flyout=${prof.flyoutDomNodes}`,
+        ...(prof.unbakedDetails.length > 0
+            ? ['Unbaked Live Stacks:', ...prof.unbakedDetails.map(u => `  slot=${u.slot} type=${u.type} blocks=${u.blocks} size=${u.w}x${u.h} svgNodes=${u.nodes} reason=${u.reason}`)]
+            : ['Unbaked Live Stacks: none']),
+        ...(prof.recentLongTasks.length > 0
+            ? ['Recent Long Tasks (>50ms):', ...prof.recentLongTasks.map(lt => `  ${lt.ts} ${lt.ms}ms (${lt.attr})`)]
+            : []),
         '',
         '--- Active Threads ---',
         ...snap.activeThreads.slice(0, 20).map(

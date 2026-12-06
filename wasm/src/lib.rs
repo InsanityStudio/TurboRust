@@ -4,6 +4,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use wasm_bindgen::prelude::*;
 
 mod blockly_layout;
+mod blockly_render;
 mod blockly_spatial;
 mod frame_batch;
 mod ir_opt;
@@ -12,6 +13,7 @@ mod pen;
 mod spatial;
 mod strings;
 pub use blockly_layout::BlocklyLayoutEngine;
+pub use blockly_render::BlocklyRenderPacker;
 pub use blockly_spatial::{BlocklySpatialIndex, ConnectionGrid};
 pub use frame_batch::SpriteBatchBuffer;
 pub use ir_opt::fold_numeric_op;
