@@ -1366,9 +1366,8 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
         };
     };
 
-    const wakeEvt = (e) => {
-        if (!e || e._trRedispatched) return;
-        if (!st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') return;
+    const wakeOnPointerDown = (e) => {
+        if (!e || !st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') return;
         const pt = clientToWs(e.clientX, e.clientY);
         const hitSlot = st.wasmIndex.hit_test(pt.x, pt.y);
         if (hitSlot < 0) {
@@ -1391,7 +1390,7 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
         if (!entry) return;
 
         if (entry.tileActive) {
-            // Temporarily reattach to test whether the click actually hit a real block pixel
+            // Temporarily reattach to test whether the pointer actually hit a real block pixel
             // or just empty background inside the stack's outer bounding box!
             const blk = entry.block;
             reattachBlockSvg(blk);
@@ -1410,43 +1409,15 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
                 return;
             }
 
-            // Clicked directly on a real block inside the baked stack -> wake it & re-dispatch onto the real block
-            // so dragging a block out works on the VERY FIRST CLICK!
+            // Clicked directly on a real block inside the baked stack!
+            // Because we wake it synchronously during `pointerdown` WITHOUT calling preventDefault(),
+            // Chromium's immediately-following native `mousedown` hits the REAL SVG block element,
+            // so Blockly drag-out AND addons like Ctrl+Click single-block drag work 100% natively on the first click!
             entry.tileActive = false;
             entry.pinnedLive = true;
             st.wasmIndex.set_cached_state(hitSlot, 0);
             renderVisibleTiles(workspace, ScratchBlocks);
-
-            if (e.type === 'mousedown' || e.type === 'pointerdown' || e.type === 'contextmenu' || e.type === 'dblclick') {
-                e.stopImmediatePropagation();
-                e.preventDefault();
-                try {
-                    const Cls = (e.type === 'pointerdown' && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
-                    const cloned = new Cls(e.type, {
-                        bubbles: true,
-                        cancelable: true,
-                        view: window,
-                        detail: e.detail,
-                        screenX: e.screenX,
-                        screenY: e.screenY,
-                        clientX: e.clientX,
-                        clientY: e.clientY,
-                        ctrlKey: e.ctrlKey,
-                        altKey: e.altKey,
-                        shiftKey: e.shiftKey,
-                        metaKey: e.metaKey,
-                        button: e.button,
-                        buttons: e.buttons,
-                        pointerId: e.pointerId,
-                        pointerType: e.pointerType,
-                        isPrimary: e.isPrimary
-                    });
-                    cloned._trRedispatched = true;
-                    realTarget.dispatchEvent(cloned);
-                } catch (_) {
-                    // Fallback: stack is now live for next interaction
-                }
-            }
+            parentSvg.style.cursor = '';
         } else if (entry.isLazy) {
             mountLazySlot(ScratchBlocks, workspace, hitSlot, false);
             renderVisibleTiles(workspace, ScratchBlocks);
@@ -1456,28 +1427,51 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
             const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
                 ? realTarget.closest('g[data-id], .blocklyDraggable')
                 : null;
-            if (hitBlockEl && (e.type === 'mousedown' || e.type === 'pointerdown')) {
-                e.stopImmediatePropagation();
-                e.preventDefault();
-                try {
-                    const Cls = (e.type === 'pointerdown' && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
-                    const cloned = new Cls(e.type, {
-                        bubbles: true, cancelable: true, view: window, detail: e.detail,
-                        screenX: e.screenX, screenY: e.screenY, clientX: e.clientX, clientY: e.clientY,
-                        ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey, metaKey: e.metaKey,
-                        button: e.button, buttons: e.buttons, pointerId: e.pointerId, pointerType: e.pointerType, isPrimary: e.isPrimary
-                    });
-                    cloned._trRedispatched = true;
-                    realTarget.dispatchEvent(cloned);
-                } catch (_) {}
+            if (hitBlockEl) {
+                entry.pinnedLive = true;
+                parentSvg.style.cursor = '';
             }
         }
     };
 
-    parentSvg.addEventListener('mousedown', wakeEvt, true);
-    parentSvg.addEventListener('pointerdown', wakeEvt, true);
-    parentSvg.addEventListener('contextmenu', wakeEvt, true);
-    parentSvg.addEventListener('dblclick', wakeEvt, true);
+    // Hover cursor feedback: show `grab` cursor when hovering over a baked/unloaded script
+    // using O(1) Rust `hit_test` (throttled to 40ms, zero DOM mutations, zero SVG waking!).
+    let lastCursorCheck = 0;
+    let cursorIsGrab = false;
+    const updateHoverCursor = (e) => {
+        if (!st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') {
+            if (cursorIsGrab) {
+                parentSvg.style.cursor = '';
+                cursorIsGrab = false;
+            }
+            return;
+        }
+        if (workspace._trFastDragActive || (workspace.isDragging && workspace.isDragging())) {
+            if (cursorIsGrab) {
+                parentSvg.style.cursor = '';
+                cursorIsGrab = false;
+            }
+            return;
+        }
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastCursorCheck < 40) return;
+        lastCursorCheck = now;
+        const pt = clientToWs(e.clientX, e.clientY);
+        const hitSlot = st.wasmIndex.hit_test(pt.x, pt.y);
+        const entry = hitSlot >= 0 ? st.slots[hitSlot] : null;
+        const shouldGrab = Boolean(entry && (entry.tileActive || entry.isLazy));
+        if (shouldGrab !== cursorIsGrab) {
+            cursorIsGrab = shouldGrab;
+            parentSvg.style.cursor = shouldGrab ? 'grab' : '';
+        }
+    };
+
+    // Wake on `pointerdown` (fires BEFORE `mousedown` in Chromium!) so the native `mousedown`
+    // hits the real SVG block for both Blockly and Ctrl+Click addons with zero synthetic events.
+    parentSvg.addEventListener('pointerdown', wakeOnPointerDown, true);
+    parentSvg.addEventListener('contextmenu', wakeOnPointerDown, true);
+    parentSvg.addEventListener('dblclick', wakeOnPointerDown, true);
+    parentSvg.addEventListener('mousemove', updateHoverCursor, {passive: true});
 };
 
 /**
