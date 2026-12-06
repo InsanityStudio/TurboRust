@@ -44,8 +44,61 @@ let lodCssInjected = false;
 /** @type {BlocklyLayoutEngine | null} */
 let sharedLayoutEngine = null;
 let cachedBlocklyCssText = null;
+let cachedBlocklyCssSheetCount = -1;
 const iconDataUriCache = new Map();
 const iconFetchInFlight = new Set();
+// Cross-sprite persistent GPU ImageBitmap tile cache (eliminates sprite-switch re-baking & load-then-unload lag!)
+const PERSISTENT_TILE_MAX = 64;
+const persistentTileCache = new Map(); // blockId -> {tile, cssSig}
+
+const getAddonCssSignature = () => {
+    if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return '';
+    try {
+        const cs = getComputedStyle(document.documentElement);
+        const zf = cs.getPropertyValue('--zebraStriping-filter') || '';
+        const zs = cs.getPropertyValue('--zebraStriping-shadeNumber') || '';
+        const zi = cs.getPropertyValue('--zebraStriping-intensity') || '';
+        return `${zf}|${zs}|${zi}`;
+    } catch (_) {
+        return '';
+    }
+};
+
+const clearPersistentTileCache = () => {
+    for (const item of persistentTileCache.values()) {
+        if (item && item.tile) closeTileBitmaps(item.tile);
+    }
+    persistentTileCache.clear();
+};
+
+const stashTileInPersistentCache = (blockId, tile, cssSig) => {
+    if (!blockId || !tile) return;
+    const prev = persistentTileCache.get(blockId);
+    if (prev && prev.tile && prev.tile !== tile) {
+        closeTileBitmaps(prev.tile);
+    }
+    persistentTileCache.delete(blockId);
+    persistentTileCache.set(blockId, {tile, cssSig: cssSig || ''});
+    while (persistentTileCache.size > PERSISTENT_TILE_MAX) {
+        const oldestKey = persistentTileCache.keys().next().value;
+        const oldest = persistentTileCache.get(oldestKey);
+        persistentTileCache.delete(oldestKey);
+        if (oldest && oldest.tile) closeTileBitmaps(oldest.tile);
+    }
+};
+
+const takeTileFromPersistentCache = (blockId, scale, cssSig) => {
+    if (!blockId) return null;
+    const item = persistentTileCache.get(blockId);
+    if (!item || !item.tile) return null;
+    if (item.cssSig !== (cssSig || '') || scale > item.tile.bakeScale * 1.65) {
+        persistentTileCache.delete(blockId);
+        closeTileBitmaps(item.tile);
+        return null;
+    }
+    persistentTileCache.delete(blockId);
+    return item.tile;
+};
 
 const categoryIdForBlockType = (typeStr) => {
     const t = String(typeStr || '');
@@ -385,10 +438,17 @@ const resetWorkspaceSpatial = (workspace) => {
         clearTimeout(st.tileBakeTimer);
         st.tileBakeTimer = 0;
     }
+    const cssSig = getAddonCssSignature();
     for (let i = 0; i < st.slots.length; i++) {
         const e = st.slots[i];
         if (e && e.tile) {
-            closeTileBitmaps(e.tile);
+            const bid = e.id || (e.block && e.block.id);
+            if (bid && !e.tileBaking) {
+                stashTileInPersistentCache(bid, e.tile, e.tile.cssSig || cssSig);
+            } else {
+                closeTileBitmaps(e.tile);
+            }
+            e.tile = null;
         }
     }
     st.panActive = false;
@@ -542,6 +602,11 @@ const invalidateStackTile = (workspace, block) => {
     const st = workspace && workspace._trSpatialState;
     if (!st || !block) return;
     const root = block.getRootBlock ? block.getRootBlock() : block;
+    if (root && root.id && persistentTileCache.has(root.id)) {
+        const prev = persistentTileCache.get(root.id);
+        persistentTileCache.delete(root.id);
+        if (prev && prev.tile) closeTileBitmaps(prev.tile);
+    }
     const slot = st.blockToSlot.get(root);
     if (slot === undefined) return;
     const entry = st.slots[slot];
@@ -664,42 +729,76 @@ const materializeAllLazyStacks = (ScratchBlocks, workspace) => {
 // Crisp Per-Stack GPU Bitmap Tile Cache + Rust WASM Hit-Test Compositor
 // -----------------------------------------------------------------------------
 const collectBlocklyCss = () => {
-    if (cachedBlocklyCssText !== null) return cachedBlocklyCssText;
-    const baseRules = [
-        '.blocklyText { fill: #fff; font-family: "Helvetica Neue", Helvetica, sans-serif; font-size: 12pt; font-weight: 500; }',
-        '.blocklyNonEditableText>text, .blocklyEditableText>text { fill: #575E75; }',
-        '.blocklyDropdownText { fill: #fff !important; }',
-        '.blocklyPath { stroke-width: 1px; }'
-    ];
-    try {
-        if (typeof document !== 'undefined' && document.styleSheets) {
-            for (let i = 0; i < document.styleSheets.length; i++) {
-                const sheet = document.styleSheets[i];
-                let rules;
-                try {
-                    rules = sheet.cssRules;
-                } catch (_) {
-                    continue;
-                }
-                if (!rules) continue;
-                for (let j = 0; j < rules.length; j++) {
-                    const text = rules[j].cssText;
-                    if (
-                        text &&
-                        text.indexOf('.blockly') !== -1 &&
-                        text.indexOf('@font-face') === -1 &&
-                        text.indexOf('tr-lod') === -1
-                    ) {
-                        baseRules.push(text);
+    const sheetCount = (typeof document !== 'undefined' && document.styleSheets) ? document.styleSheets.length : 0;
+    if (cachedBlocklyCssText === null || cachedBlocklyCssSheetCount !== sheetCount) {
+        const baseRules = [
+            '.blocklyText { fill: #fff; font-family: "Helvetica Neue", Helvetica, sans-serif; font-size: 12pt; font-weight: 500; }',
+            '.blocklyNonEditableText>text, .blocklyEditableText>text { fill: #575E75; }',
+            '.blocklyDropdownText { fill: #fff !important; }',
+            '.blocklyPath { stroke-width: 1px; }'
+        ];
+        try {
+            if (typeof document !== 'undefined' && document.styleSheets) {
+                for (let i = 0; i < document.styleSheets.length; i++) {
+                    const sheet = document.styleSheets[i];
+                    let rules;
+                    try {
+                        rules = sheet.cssRules;
+                    } catch (_) {
+                        continue;
+                    }
+                    if (!rules) continue;
+                    for (let j = 0; j < rules.length; j++) {
+                        const text = rules[j].cssText;
+                        if (
+                            text &&
+                            (
+                                text.indexOf('.blockly') !== -1 ||
+                                text.indexOf('.sa-zebra-stripe') !== -1 ||
+                                text.indexOf('.sa-') !== -1
+                            ) &&
+                            text.indexOf('@font-face') === -1 &&
+                            text.indexOf('tr-lod') === -1
+                        ) {
+                            baseRules.push(text);
+                        }
                     }
                 }
             }
+        } catch (_) {
+            // Fallback to base rules
         }
-    } catch (_) {
-        // Fallback to base rules
+        cachedBlocklyCssText = baseRules.join('\n');
+        cachedBlocklyCssSheetCount = sheetCount;
     }
-    cachedBlocklyCssText = baseRules.join('\n');
-    return cachedBlocklyCssText;
+
+    // Append live computed :root CSS variables for zebra-striping & block-styling addons
+    let rootVars = '';
+    if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+        try {
+            const cs = getComputedStyle(document.documentElement);
+            const varNames = [
+                '--zebraStriping-shadeNumber',
+                '--zebraStriping-intensity',
+                '--zebraStriping-percent',
+                '--zebraStriping-bright',
+                '--zebraStriping-saturate',
+                '--zebraStriping-filter',
+                '--zebraStriping-replacementGlow'
+            ];
+            const decls = [];
+            for (let i = 0; i < varNames.length; i++) {
+                const v = cs.getPropertyValue(varNames[i]);
+                if (v && v.trim()) {
+                    decls.push(`${varNames[i]}:${v.trim()};`);
+                }
+            }
+            if (decls.length > 0) {
+                rootVars = `\n:root { ${decls.join(' ')} }\n`;
+            }
+        } catch (_) {}
+    }
+    return cachedBlocklyCssText + rootVars;
 };
 
 const warmIconDataUri = (href, workspace = null, ScratchBlocks = null) => {
@@ -1123,6 +1222,7 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
         return;
     }
     const css = collectBlocklyCss();
+    const cssSig = getAddonCssSignature();
     const version = entry.tileVersion || 0;
     entry.tileBaking = true;
     st.tileBakeInFlight++;
@@ -1197,7 +1297,8 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
                 offsetY: tileOffsetY,
                 vbW,
                 vbH,
-                bakeScale
+                bakeScale,
+                cssSig
             };
         } else if (!activatedEarly) {
             entry.tile = {
@@ -1206,7 +1307,8 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
                 offsetY: tileOffsetY,
                 vbW,
                 vbH,
-                bakeScale
+                bakeScale,
+                cssSig
             };
         }
         if (!activatedEarly) {
@@ -1344,6 +1446,118 @@ const scheduleTileBaking = (workspace, ScratchBlocks) => {
     }, 120);
 };
 
+const findFieldUnderElement = (block, targetEl, stopEl) => {
+    if (!block || !targetEl || !Array.isArray(block.inputList)) return null;
+    const fields = [];
+    for (let i = 0; i < block.inputList.length; i++) {
+        const row = block.inputList[i].fieldRow;
+        if (!row) continue;
+        for (let j = 0; j < row.length; j++) {
+            if (row[j] && row[j].fieldGroup_) {
+                fields.push(row[j]);
+            }
+        }
+    }
+    if (fields.length === 0) return null;
+    let cur = targetEl;
+    while (cur && cur !== stopEl) {
+        for (let i = 0; i < fields.length; i++) {
+            if (fields[i].fieldGroup_ === cur) {
+                return fields[i];
+            }
+        }
+        cur = cur.parentNode;
+    }
+    return null;
+};
+
+const wakeStackForDirectInteraction = (ScratchBlocks, workspace, clientX, clientY) => {
+    const st = workspace && workspace._trSpatialState;
+    if (!st || !st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') return null;
+    const parentSvg = workspace.getParentSvg && workspace.getParentSvg();
+    if (!parentSvg) return null;
+
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!st.cachedSvgRect || (now - st.cachedSvgRectTime) > 300) {
+        st.cachedSvgRect = parentSvg.getBoundingClientRect();
+        st.cachedSvgRectTime = now;
+    }
+    const rect = st.cachedSvgRect;
+    const pos = getWorkspaceCanvasPos(ScratchBlocks, workspace);
+    const scale = workspace.scale || 1;
+    const wsX = (clientX - rect.left - pos.x) / scale;
+    const wsY = (clientY - rect.top - pos.y) / scale;
+
+    const hitSlot = st.wasmIndex.hit_test(wsX, wsY);
+    if (hitSlot < 0) {
+        // Clicked empty workspace background: unpin any previously pinned stacks so they can bake cleanly
+        let unpinned = false;
+        for (let i = 0; i < st.slots.length; i++) {
+            const slotEntry = st.slots[i];
+            if (slotEntry && slotEntry.pinnedLive) {
+                slotEntry.pinnedLive = false;
+                unpinned = true;
+            }
+        }
+        if (unpinned) {
+            scheduleTileBaking(workspace, ScratchBlocks);
+        }
+        return null;
+    }
+
+    const entry = st.slots[hitSlot];
+    if (!entry) return null;
+
+    if (entry.tileActive) {
+        const blk = entry.block;
+        reattachBlockSvg(blk);
+        const svgRoot = blk && blk.getSvgRoot && blk.getSvgRoot();
+        if (svgRoot) svgRoot.style.display = '';
+
+        const realTarget = typeof document !== 'undefined' && document.elementFromPoint
+            ? document.elementFromPoint(clientX, clientY)
+            : null;
+        const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
+            ? realTarget.closest('g[data-id]')
+            : null;
+
+        if (!hitBlockEl) {
+            // Clicked empty background inside AABB -> immediately return stack to GPU tile!
+            detachBlockSvg(blk);
+            return null;
+        }
+
+        // Clicked directly on a real block/field/dropdown inside the baked stack!
+        entry.tileActive = false;
+        entry.pinnedLive = true;
+        st.wasmIndex.set_cached_state(hitSlot, 0);
+        renderVisibleTiles(workspace, ScratchBlocks);
+        parentSvg.style.cursor = '';
+
+        const blockId = hitBlockEl.getAttribute('data-id');
+        const hitBlock = (blockId && workspace.getBlockById(blockId)) || blk;
+        const hitField = findFieldUnderElement(hitBlock, realTarget, hitBlockEl);
+        return {block: hitBlock, field: hitField, target: realTarget};
+    } else if (entry.isLazy) {
+        const blk = mountLazySlot(ScratchBlocks, workspace, hitSlot, false);
+        renderVisibleTiles(workspace, ScratchBlocks);
+        const realTarget = typeof document !== 'undefined' && document.elementFromPoint
+            ? document.elementFromPoint(clientX, clientY)
+            : null;
+        const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
+            ? realTarget.closest('g[data-id]')
+            : null;
+        if (!hitBlockEl) return null;
+        entry.pinnedLive = true;
+        parentSvg.style.cursor = '';
+        const blockId = hitBlockEl.getAttribute('data-id');
+        const hitBlock = (blockId && workspace.getBlockById(blockId)) || blk;
+        const hitField = findFieldUnderElement(hitBlock, realTarget, hitBlockEl);
+        return {block: hitBlock, field: hitField, target: realTarget};
+    }
+    return null;
+};
+
 const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
     const st = ensureWorkspaceSpatial(workspace);
     if (!st || st.hitListenersAttached) return;
@@ -1364,144 +1578,6 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
             x: (clientX - rect.left - pos.x) / scale,
             y: (clientY - rect.top - pos.y) / scale
         };
-    };
-
-    // Helper: wake a baked GPU tile or lazy stack ONLY if the pointer actually hits a real block pixel.
-    // Returns the real SVG element under (clientX, clientY) if a block was hit & woken, else null.
-    const wakeIfBlockHitAt = (clientX, clientY) => {
-        if (!st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') return null;
-        const pt = clientToWs(clientX, clientY);
-        const hitSlot = st.wasmIndex.hit_test(pt.x, pt.y);
-        if (hitSlot < 0) {
-            // Clicked empty workspace background: unpin any previously pinned stacks so they can bake cleanly
-            let unpinned = false;
-            for (let i = 0; i < st.slots.length; i++) {
-                const slotEntry = st.slots[i];
-                if (slotEntry && slotEntry.pinnedLive) {
-                    slotEntry.pinnedLive = false;
-                    unpinned = true;
-                }
-            }
-            if (unpinned) {
-                scheduleTileBaking(workspace, ScratchBlocks);
-            }
-            return null;
-        }
-
-        const entry = st.slots[hitSlot];
-        if (!entry) return null;
-
-        if (entry.tileActive) {
-            // Temporarily reattach to test whether the pointer actually hit a real block pixel
-            // or just empty background inside the stack's outer bounding box!
-            const blk = entry.block;
-            reattachBlockSvg(blk);
-            const svgRoot = blk && blk.getSvgRoot && blk.getSvgRoot();
-            if (svgRoot) svgRoot.style.display = '';
-            const realTarget = typeof document !== 'undefined' && document.elementFromPoint
-                ? document.elementFromPoint(clientX, clientY)
-                : null;
-            const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
-                ? realTarget.closest('g[data-id], .blocklyDraggable')
-                : null;
-
-            if (!hitBlockEl) {
-                // Clicked empty background inside AABB -> put stack right back into GPU tile so background drag never wakes it!
-                detachBlockSvg(blk);
-                return null;
-            }
-
-            // Clicked directly on a real block/input/dropdown inside the baked stack!
-            entry.tileActive = false;
-            entry.pinnedLive = true;
-            st.wasmIndex.set_cached_state(hitSlot, 0);
-            renderVisibleTiles(workspace, ScratchBlocks);
-            parentSvg.style.cursor = '';
-            return realTarget;
-        } else if (entry.isLazy) {
-            mountLazySlot(ScratchBlocks, workspace, hitSlot, false);
-            renderVisibleTiles(workspace, ScratchBlocks);
-            const realTarget = typeof document !== 'undefined' && document.elementFromPoint
-                ? document.elementFromPoint(clientX, clientY)
-                : null;
-            const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
-                ? realTarget.closest('g[data-id], .blocklyDraggable')
-                : null;
-            if (hitBlockEl) {
-                entry.pinnedLive = true;
-                parentSvg.style.cursor = '';
-                return realTarget;
-            }
-        }
-        return null;
-    };
-
-    let pendingWokenTarget = null;
-    let pendingWokenTime = 0;
-
-    // 1) `pointerdown` wakes the stack BEFORE `mousedown` fires (NEVER calling preventDefault() on pointerdown!).
-    const onPointerDown = (e) => {
-        if (!e) return;
-        const target = wakeIfBlockHitAt(e.clientX, e.clientY);
-        if (target) {
-            pendingWokenTarget = target;
-            pendingWokenTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        } else {
-            pendingWokenTarget = null;
-        }
-    };
-
-    // 2) Chromium caches the hit-test target across `pointerdown` -> `mousedown`, so the native `mousedown`
-    //    would still have `e.target = blocklyMainBackground`! Intercept it on `document` capture phase
-    //    (BEFORE Blockly AND BEFORE Ctrl+Click addons!) and re-dispatch a fresh `mousedown` onto `realTarget`
-    //    so block dragging, Ctrl+Click single-block drag, input editing, and dropdowns all work on the VERY FIRST CLICK!
-    const onDocumentMouseEvent = (e) => {
-        if (!e || e._trRedispatched) return;
-        if (!parentSvg.isConnected || workspace.isVisible_ === false) return;
-        // Only intercept events targeting the main workspace SVG (not flyout/HTML UI)
-        if (!e.target || (e.target !== parentSvg && !parentSvg.contains(e.target))) return;
-
-        // If the event ALREADY targets a real block, let it pass through untouched!
-        if (typeof e.target.closest === 'function' && e.target.closest('g[data-id], .blocklyDraggable')) {
-            pendingWokenTarget = null;
-            return;
-        }
-
-        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        let realTarget = null;
-        if (pendingWokenTarget && (now - pendingWokenTime) < 120 && pendingWokenTarget.isConnected) {
-            realTarget = pendingWokenTarget;
-            pendingWokenTarget = null;
-        } else {
-            realTarget = wakeIfBlockHitAt(e.clientX, e.clientY);
-        }
-
-        if (!realTarget) return;
-
-        e.stopImmediatePropagation();
-        e.preventDefault();
-        try {
-            const cloned = new MouseEvent(e.type, {
-                bubbles: true,
-                cancelable: true,
-                view: window,
-                detail: e.detail,
-                screenX: e.screenX,
-                screenY: e.screenY,
-                clientX: e.clientX,
-                clientY: e.clientY,
-                ctrlKey: e.ctrlKey,
-                altKey: e.altKey,
-                shiftKey: e.shiftKey,
-                metaKey: e.metaKey,
-                button: e.button,
-                buttons: e.buttons
-            });
-            cloned._trRedispatched = true;
-            realTarget.dispatchEvent(cloned);
-        } catch (_) {
-            // Fallback: stack is now live for next interaction
-        }
     };
 
     // Hover cursor feedback: show `grab` cursor when hovering over a baked/unloaded script
@@ -1536,13 +1612,7 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
         }
     };
 
-    parentSvg.addEventListener('pointerdown', onPointerDown, true);
     parentSvg.addEventListener('mousemove', updateHoverCursor, {passive: true});
-    if (typeof document !== 'undefined') {
-        document.addEventListener('mousedown', onDocumentMouseEvent, true);
-        document.addEventListener('contextmenu', onDocumentMouseEvent, true);
-        document.addEventListener('dblclick', onDocumentMouseEvent, true);
-    }
 };
 
 /**
@@ -2016,6 +2086,33 @@ export const patchScratchBlocks = (ScratchBlocks) => {
     // -------------------------------------------------------------------------
     if (ScratchBlocks.WorkspaceSvg && ScratchBlocks.WorkspaceSvg.prototype) {
         const wsProto = ScratchBlocks.WorkspaceSvg.prototype;
+
+        // First-click direct interaction on baked GPU tile / lazy scripts:
+        // Runs directly inside WorkspaceSvg.onMouseDown_ with the REAL trusted browser MouseEvent!
+        // Sets gesture.startField_ (for inputs/dropdowns) + gesture.startBlock_ (for drag-out & Ctrl+Click addons)
+        // right before gesture.handleWsStart(e, this) -> gesture.doStart(e), with ZERO synthetic events!
+        const origWsMouseDown = wsProto.onMouseDown_;
+        if (typeof origWsMouseDown === 'function') {
+            wsProto.onMouseDown_ = function (e) {
+                if (
+                    isMainWorkspace(this) &&
+                    e &&
+                    typeof e.clientX === 'number' &&
+                    (!this.currentGesture_ || !this.currentGesture_.startBlock_)
+                ) {
+                    const hit = wakeStackForDirectInteraction(ScratchBlocks, this, e.clientX, e.clientY);
+                    if (hit && hit.block) {
+                        if (hit.field && typeof hit.field.onMouseDown_ === 'function') {
+                            hit.field.onMouseDown_(e);
+                        }
+                        if (typeof hit.block.onMouseDown_ === 'function') {
+                            hit.block.onMouseDown_(e);
+                        }
+                    }
+                }
+                return origWsMouseDown.call(this, e);
+            };
+        }
 
         const bumpPanLod = (ws) => {
             if (!isMainWorkspace(ws)) return;
@@ -2862,7 +2959,7 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 const deferredEntries = [];
                 const immediateXmlById = new Map();
                 let immediateCount = 0;
-                const MAX_IMMEDIATE = 12;
+                const MAX_IMMEDIATE = 8;
 
                 for (let i = 0; i < topStacks.length; i++) {
                     const node = topStacks[i];
@@ -2930,15 +3027,29 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                     }
                 }
 
-                // Pre-pack ALL mounted immediate stacks into Rust BlocklyRenderPacker too
-                // so fast-drag renders them at 60-120 FPS even before GPU ImageBitmap tiles finish baking!
-                if (st && st.renderPacker && immediateXmlById.size > 0) {
+                // Pre-pack mounted immediate stacks into Rust BlocklyRenderPacker AND
+                // immediately hydrate any cached GPU ImageBitmap tiles from persistentTileCache
+                // so switching sprites has ZERO re-baking and ZERO load-then-unload flash!
+                if (st) {
+                    const cssSig = getAddonCssSignature();
                     for (let i = 0; i < st.slots.length; i++) {
                         const entry = st.slots[i];
-                        if (entry && !entry.isLazy && entry.block && entry.block.id) {
-                            const xmlN = immediateXmlById.get(entry.block.id);
+                        if (!entry || entry.isLazy || !entry.block) continue;
+                        const bid = entry.block.id;
+                        if (st.renderPacker && bid && immediateXmlById.size > 0) {
+                            const xmlN = immediateXmlById.get(bid);
                             if (xmlN) {
                                 estimateStackBoundsRust(xmlN, st.renderPacker, i);
+                            }
+                        }
+                        if (bid) {
+                            const cachedTile = takeTileFromPersistentCache(bid, scale, cssSig);
+                            if (cachedTile) {
+                                entry.tile = cachedTile;
+                                entry.tileActive = true;
+                                ensureTileCanvas(workspace);
+                                if (st.wasmIndex) st.wasmIndex.set_cached_state(i, 1);
+                                detachBlockSvg(entry.block);
                             }
                         }
                     }
@@ -3010,6 +3121,24 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                 const ids = origClearAndLoad.call(this, xml, workspace);
                 if (workspace) {
                     workspace._trHasRenderedOnce = true;
+                    // Also hydrate persistent GPU tiles immediately on medium sprites!
+                    if (isMainWorkspace(workspace) && workspace._trSpatialState && persistentTileCache.size > 0) {
+                        const st = workspace._trSpatialState;
+                        const scale = workspace.scale || 1;
+                        const cssSig = getAddonCssSignature();
+                        for (let i = 0; i < st.slots.length; i++) {
+                            const entry = st.slots[i];
+                            if (!entry || entry.isLazy || !entry.block || !entry.block.id) continue;
+                            const cachedTile = takeTileFromPersistentCache(entry.block.id, scale, cssSig);
+                            if (cachedTile) {
+                                entry.tile = cachedTile;
+                                entry.tileActive = true;
+                                ensureTileCanvas(workspace);
+                                if (st.wasmIndex) st.wasmIndex.set_cached_state(i, 1);
+                                detachBlockSvg(entry.block);
+                            }
+                        }
+                    }
                 }
                 return ids;
             } finally {
@@ -3122,6 +3251,7 @@ export const optimizeVmWorkspaceXml = (vm) => {
 
     if (vm.runtime && typeof vm.runtime.on === 'function') {
         vm.runtime.on('PROJECT_LOADED', () => {
+            clearPersistentTileCache();
             if (vm.runtime && Array.isArray(vm.runtime.targets)) {
                 for (let i = 0; i < vm.runtime.targets.length; i++) {
                     const t = vm.runtime.targets[i];
