@@ -747,9 +747,9 @@ const ensureTileCanvas = (workspace) => {
     canvas.style.width = '100%';
     canvas.style.height = '100%';
     canvas.style.pointerEvents = 'none';
-    // Sit above blocklySvg canvas but below drag surface & toolbox HTML div;
+    // Sit above blocklySvg canvas but below block drag surface & toolbox HTML div;
     // draw-time ctx.clip() strictly excludes flyout & scrollbars.
-    canvas.style.zIndex = '15';
+    canvas.style.zIndex = '5';
     canvas.style.display = 'none';
     container.appendChild(canvas);
     st.tileCanvas = canvas;
@@ -2517,6 +2517,46 @@ export const patchScratchBlocks = (ScratchBlocks) => {
             }
             this._trDeferredMove = null;
             return origGridMoveTo.call(this, x, y);
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // 4e. Auto-Wake Baked GPU Stacks When Dragging a Block Over Them (Snapping!)
+    // -------------------------------------------------------------------------
+    if (ScratchBlocks.BlockDragger && ScratchBlocks.BlockDragger.prototype && typeof ScratchBlocks.BlockDragger.prototype.dragBlock === 'function') {
+        const bdProto = ScratchBlocks.BlockDragger.prototype;
+        const origDragBlock = bdProto.dragBlock;
+        bdProto.dragBlock = function (e, currentDragDeltaXY) {
+            const ws = this.workspace_;
+            const st = ws && isMainWorkspace(ws) ? ws._trSpatialState : null;
+            if (st && st.wasmIndex && e && typeof e.clientX === 'number') {
+                const parentSvg = ws.getParentSvg && ws.getParentSvg();
+                if (parentSvg) {
+                    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                    if (!st.cachedSvgRect || (now - st.cachedSvgRectTime) > 300) {
+                        st.cachedSvgRect = parentSvg.getBoundingClientRect();
+                        st.cachedSvgRectTime = now;
+                    }
+                    const rect = st.cachedSvgRect;
+                    const pos = getWorkspaceCanvasPos(ScratchBlocks, ws);
+                    const scale = ws.scale || 1;
+                    const wsX = (e.clientX - rect.left - pos.x) / scale;
+                    const wsY = (e.clientY - rect.top - pos.y) / scale;
+                    let hitSlot = st.wasmIndex.hit_test(wsX, wsY);
+                    if (hitSlot < 0) hitSlot = st.wasmIndex.hit_test(wsX, wsY + 40);
+                    if (hitSlot < 0) hitSlot = st.wasmIndex.hit_test(wsX, wsY - 40);
+                    if (hitSlot >= 0) {
+                        const entry = st.slots[hitSlot];
+                        if (entry && entry.tileActive) {
+                            wakeSlotToLiveSvg(ws, hitSlot, true);
+                        } else if (entry && entry.isLazy) {
+                            mountLazySlot(ScratchBlocks, ws, hitSlot, false);
+                            renderVisibleTiles(ws, ScratchBlocks);
+                        }
+                    }
+                }
+            }
+            return origDragBlock.call(this, e, currentDragDeltaXY);
         };
     }
 
