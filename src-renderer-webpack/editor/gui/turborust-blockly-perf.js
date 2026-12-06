@@ -32,7 +32,7 @@ const HEAVY_SCRIPT_THRESHOLD = 24;
 const MAX_LAZY_MOUNTS_PER_FRAME = 1;
 const MAX_LAZY_MOUNT_BUDGET_MS = 6;
 const LOD_PAN_SCALE = 0.85;
-const TILE_MIN_BLOCKS = 4;
+const TILE_MIN_BLOCKS = 6;
 const TILE_MAX_WIDTH = 6400;
 const TILE_MAX_STACK_HEIGHT = 32768;
 const TILE_STRIP_HEIGHT = 2048;
@@ -1276,7 +1276,7 @@ const bakeStackTileAsync = (workspace, slot, ScratchBlocks) => {
 const scheduleTileBaking = (workspace, ScratchBlocks) => {
     const st = workspace && workspace._trSpatialState;
     if (!st || !st.wasmIndex || st.tileBakeTimer) return;
-    if (st.wasmIndex.active_count() < HEAVY_SCRIPT_THRESHOLD) return;
+    if (st.wasmIndex.active_count() < 1) return;
     st.tileBakeTimer = setTimeout(() => {
         st.tileBakeTimer = 0;
         if (!workspace || workspace._trSpatialState !== st || workspace.isVisible_ === false) return;
@@ -1366,9 +1366,11 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
         };
     };
 
-    const wakeOnPointerDown = (e) => {
-        if (!e || !st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') return;
-        const pt = clientToWs(e.clientX, e.clientY);
+    // Helper: wake a baked GPU tile or lazy stack ONLY if the pointer actually hits a real block pixel.
+    // Returns the real SVG element under (clientX, clientY) if a block was hit & woken, else null.
+    const wakeIfBlockHitAt = (clientX, clientY) => {
+        if (!st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') return null;
+        const pt = clientToWs(clientX, clientY);
         const hitSlot = st.wasmIndex.hit_test(pt.x, pt.y);
         if (hitSlot < 0) {
             // Clicked empty workspace background: unpin any previously pinned stacks so they can bake cleanly
@@ -1383,11 +1385,11 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
             if (unpinned) {
                 scheduleTileBaking(workspace, ScratchBlocks);
             }
-            return;
+            return null;
         }
 
         const entry = st.slots[hitSlot];
-        if (!entry) return;
+        if (!entry) return null;
 
         if (entry.tileActive) {
             // Temporarily reattach to test whether the pointer actually hit a real block pixel
@@ -1397,7 +1399,7 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
             const svgRoot = blk && blk.getSvgRoot && blk.getSvgRoot();
             if (svgRoot) svgRoot.style.display = '';
             const realTarget = typeof document !== 'undefined' && document.elementFromPoint
-                ? document.elementFromPoint(e.clientX, e.clientY)
+                ? document.elementFromPoint(clientX, clientY)
                 : null;
             const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
                 ? realTarget.closest('g[data-id], .blocklyDraggable')
@@ -1406,23 +1408,21 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
             if (!hitBlockEl) {
                 // Clicked empty background inside AABB -> put stack right back into GPU tile so background drag never wakes it!
                 detachBlockSvg(blk);
-                return;
+                return null;
             }
 
-            // Clicked directly on a real block inside the baked stack!
-            // Because we wake it synchronously during `pointerdown` WITHOUT calling preventDefault(),
-            // Chromium's immediately-following native `mousedown` hits the REAL SVG block element,
-            // so Blockly drag-out AND addons like Ctrl+Click single-block drag work 100% natively on the first click!
+            // Clicked directly on a real block/input/dropdown inside the baked stack!
             entry.tileActive = false;
             entry.pinnedLive = true;
             st.wasmIndex.set_cached_state(hitSlot, 0);
             renderVisibleTiles(workspace, ScratchBlocks);
             parentSvg.style.cursor = '';
+            return realTarget;
         } else if (entry.isLazy) {
             mountLazySlot(ScratchBlocks, workspace, hitSlot, false);
             renderVisibleTiles(workspace, ScratchBlocks);
             const realTarget = typeof document !== 'undefined' && document.elementFromPoint
-                ? document.elementFromPoint(e.clientX, e.clientY)
+                ? document.elementFromPoint(clientX, clientY)
                 : null;
             const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
                 ? realTarget.closest('g[data-id], .blocklyDraggable')
@@ -1430,7 +1430,77 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
             if (hitBlockEl) {
                 entry.pinnedLive = true;
                 parentSvg.style.cursor = '';
+                return realTarget;
             }
+        }
+        return null;
+    };
+
+    let pendingWokenTarget = null;
+    let pendingWokenTime = 0;
+
+    // 1) `pointerdown` wakes the stack BEFORE `mousedown` fires (NEVER calling preventDefault() on pointerdown!).
+    const onPointerDown = (e) => {
+        if (!e) return;
+        const target = wakeIfBlockHitAt(e.clientX, e.clientY);
+        if (target) {
+            pendingWokenTarget = target;
+            pendingWokenTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        } else {
+            pendingWokenTarget = null;
+        }
+    };
+
+    // 2) Chromium caches the hit-test target across `pointerdown` -> `mousedown`, so the native `mousedown`
+    //    would still have `e.target = blocklyMainBackground`! Intercept it on `document` capture phase
+    //    (BEFORE Blockly AND BEFORE Ctrl+Click addons!) and re-dispatch a fresh `mousedown` onto `realTarget`
+    //    so block dragging, Ctrl+Click single-block drag, input editing, and dropdowns all work on the VERY FIRST CLICK!
+    const onDocumentMouseEvent = (e) => {
+        if (!e || e._trRedispatched) return;
+        if (!parentSvg.isConnected || workspace.isVisible_ === false) return;
+        // Only intercept events targeting the main workspace SVG (not flyout/HTML UI)
+        if (!e.target || (e.target !== parentSvg && !parentSvg.contains(e.target))) return;
+
+        // If the event ALREADY targets a real block, let it pass through untouched!
+        if (typeof e.target.closest === 'function' && e.target.closest('g[data-id], .blocklyDraggable')) {
+            pendingWokenTarget = null;
+            return;
+        }
+
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        let realTarget = null;
+        if (pendingWokenTarget && (now - pendingWokenTime) < 120 && pendingWokenTarget.isConnected) {
+            realTarget = pendingWokenTarget;
+            pendingWokenTarget = null;
+        } else {
+            realTarget = wakeIfBlockHitAt(e.clientX, e.clientY);
+        }
+
+        if (!realTarget) return;
+
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        try {
+            const cloned = new MouseEvent(e.type, {
+                bubbles: true,
+                cancelable: true,
+                view: window,
+                detail: e.detail,
+                screenX: e.screenX,
+                screenY: e.screenY,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                ctrlKey: e.ctrlKey,
+                altKey: e.altKey,
+                shiftKey: e.shiftKey,
+                metaKey: e.metaKey,
+                button: e.button,
+                buttons: e.buttons
+            });
+            cloned._trRedispatched = true;
+            realTarget.dispatchEvent(cloned);
+        } catch (_) {
+            // Fallback: stack is now live for next interaction
         }
     };
 
@@ -1466,12 +1536,13 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
         }
     };
 
-    // Wake on `pointerdown` (fires BEFORE `mousedown` in Chromium!) so the native `mousedown`
-    // hits the real SVG block for both Blockly and Ctrl+Click addons with zero synthetic events.
-    parentSvg.addEventListener('pointerdown', wakeOnPointerDown, true);
-    parentSvg.addEventListener('contextmenu', wakeOnPointerDown, true);
-    parentSvg.addEventListener('dblclick', wakeOnPointerDown, true);
+    parentSvg.addEventListener('pointerdown', onPointerDown, true);
     parentSvg.addEventListener('mousemove', updateHoverCursor, {passive: true});
+    if (typeof document !== 'undefined') {
+        document.addEventListener('mousedown', onDocumentMouseEvent, true);
+        document.addEventListener('contextmenu', onDocumentMouseEvent, true);
+        document.addEventListener('dblclick', onDocumentMouseEvent, true);
+    }
 };
 
 /**
@@ -1795,7 +1866,7 @@ export const patchScratchBlocks = (ScratchBlocks) => {
             if (st && st.wasmIndex && st.wasmIndex.active_count() > 0) {
                 attachWorkspaceHitListeners(ScratchBlocks, workspace);
                 const totalScripts = st.wasmIndex.active_count();
-                const isHeavy = totalScripts >= HEAVY_SCRIPT_THRESHOLD;
+                const isHeavy = totalScripts >= 1;
                 const isDragging = Boolean(workspace.isDragging && workspace.isDragging());
 
                 // 1) Skip heavy SVG drop-shadow filters during active pan/drag on giant sprites
@@ -2373,7 +2444,7 @@ export const patchScratchBlocks = (ScratchBlocks) => {
             wdProto.startDrag = function () {
                 const ws = this.workspace_;
                 const st = ws && isMainWorkspace(ws) ? ws._trSpatialState : null;
-                if (st && st.wasmIndex && st.wasmIndex.active_count() >= HEAVY_SCRIPT_THRESHOLD) {
+                if (st && st.wasmIndex && st.wasmIndex.active_count() >= 1) {
                     if (ScratchBlocks.selected) {
                         ScratchBlocks.selected.unselect();
                     }
