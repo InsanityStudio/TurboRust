@@ -1,0 +1,171 @@
+/* Matches scratch-gui/src/components/tw-settings-modal/settings-modal.css */
+
+.container {
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+    padding: 0.75rem 1rem;
+    margin: 0.25rem 0;
+    border-radius: 4px;
+    background-color: var(--ui-secondary, #f9f9f9);
+    border: 1px solid var(--ui-black-transparent, rgba(0, 0, 0, 0.12));
+    font-family: "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+.status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+.status-title {
+    font-size: 0.875rem;
+    font-weight: bold;
+    color: var(--text-primary, #575e75);
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+}
+
+.status-dot {
+    width: 0.5rem;
+    height: 0.5rem;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background-color: #d97706;
+}
+
+.status-dot-full {
+    background-color: #0f9d58;
+}
+
+:global([theme="dark"]) .status-dot-full {
+    background-color: #4ade80;
+}
+
+:global([theme="dark"]) .status-dot {
+    background-color: #fbbf24;
+}
+
+:global([theme="dark"]) .status-dot.status-dot-full {
+    background-color: #4ade80;
+}
+
+.storage-badge {
+    font-size: 0.75rem;
+    font-weight: bold;
+    color: var(--text-primary, #575e75);
+    opacity: 0.8;
+    font-variant-numeric: tabular-nums;
+}
+
+.description {
+    font-size: 0.8125rem;
+    line-height: 1.4;
+    color: var(--text-primary, #575e75);
+    opacity: 0.85;
+}
+
+.path-line {
+    font-size: 0.72rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: var(--text-primary, #575e75);
+    opacity: 0.65;
+    word-break: break-all;
+}
+
+.progress-wrapper {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+}
+
+.progress-track {
+    width: 100%;
+    height: 0.5rem;
+    border-radius: 999px;
+    background-color: var(--ui-black-transparent, rgba(0, 0, 0, 0.12));
+    overflow: hidden;
+}
+
+.progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background-color: var(--looks-secondary, #704cff);
+    transition: width 0.15s ease;
+}
+
+.progress-text {
+    font-size: 0.75rem;
+    color: var(--text-primary, #575e75);
+    opacity: 0.85;
+    font-variant-numeric: tabular-nums;
+}
+
+.error-text {
+    font-size: 0.8rem;
+    color: #d93025;
+    line-height: 1.35;
+}
+
+:global([theme="dark"]) .error-text {
+    color: #f28b82;
+}
+
+.button-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.125rem;
+}
+
+.primary-button {
+    font-family: inherit;
+    font-size: 0.85rem;
+    font-weight: bold;
+    background-color: var(--looks-secondary, #704cff);
+    color: #ffffff;
+    border: none;
+    padding: 0.5rem 1rem;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: filter 0.15s ease, opacity 0.15s ease;
+}
+
+.primary-button:hover:not(:disabled) {
+    filter: brightness(1.06);
+}
+
+.primary-button:active,
+.primary-button:focus-visible {
+    box-shadow: 0 0 0 3px var(--looks-transparent, rgba(112, 76, 255, 0.25));
+}
+
+.primary-button:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.secondary-button {
+    font-family: inherit;
+    font-size: 0.85rem;
+    font-weight: bold;
+    background-color: var(--ui-white, #ffffff);
+    color: var(--text-primary, #575e75);
+    border: 1px solid var(--ui-black-transparent, rgba(0, 0, 0, 0.18));
+    padding: 0.5rem 1rem;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: filter 0.15s ease, opacity 0.15s ease;
+}
+
+.secondary-button:hover:not(:disabled) {
+    filter: brightness(0.95);
+}
+
+.secondary-button:disabled {
+    opacity: 0.55;
+    cursor: default;
+}

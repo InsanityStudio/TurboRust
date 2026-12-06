@@ -32,7 +32,16 @@ contextBridge.exposeInMainWorld('EditorPreload', {
   setExportForPackager: (callback) => {
     exportForPackager = callback;
   },
-  setIsFullScreen: (isFullScreen) => ipcRenderer.invoke('set-is-full-screen', isFullScreen)
+  setIsFullScreen: (isFullScreen) => ipcRenderer.invoke('set-is-full-screen', isFullScreen),
+  getOfflineLibraryStatus: () => ipcRenderer.invoke('offline-library:status'),
+  startOfflineLibraryDownload: () => ipcRenderer.invoke('offline-library:download'),
+  cancelOfflineLibraryDownload: () => ipcRenderer.invoke('offline-library:cancel'),
+  removeOfflineLibrary: () => ipcRenderer.invoke('offline-library:remove'),
+  onOfflineLibraryProgress: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('offline-library:progress', listener);
+    return () => ipcRenderer.removeListener('offline-library:progress', listener);
+  }
 });
 
 let exportForPackager = () => Promise.reject(new Error('exportForPackager missing'));

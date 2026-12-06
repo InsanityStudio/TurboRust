@@ -14,6 +14,24 @@ import { computeMD5, computeSHA256, persistentFetch } from './lib.mjs';
 const outDirectory = pathUtil.join(import.meta.dirname, '../dist-library-files');
 
 /**
+ * Minimal default offline asset set bundled into the installer:
+ * - Dango sprite & all of its costumes (Dango, Dango Cat)
+ * - Neon Tunnel backdrop
+ * - Pop, Meow, and Meow2 sounds
+ *
+ * Remaining Scratch library assets are fetched on-demand when online or can be
+ * downloaded in-app via Settings -> Offline Asset Library.
+ */
+const MINIMAL_DEFAULT_ASSET_MD5S = new Set([
+  'b4ab6b3b69de1bc3ed6a94ace172a0b0', // Dango costume (svg)
+  '927d672925e7b99f7813735c484c6922', // Dango Cat costume (svg)
+  '57d2b13b2f73d3d878c72810c137b0d6', // Neon Tunnel backdrop (png)
+  '83a9787d4cb6f3b7632b4ddfebf74367', // Pop sound (wav)
+  '83c36d806dc92327b9e7049a565c6bff', // Meow sound (wav)
+  'cf51a0c4088942d95bcc20af13202710'  // Meow2 sound (wav)
+]);
+
+/**
  * @param {AssetMetadata[]} remainingAssets List of remaining assets. Modified in-place.
  */
 const startDownloading = async (remainingAssets) => {
@@ -80,17 +98,45 @@ const startDownloading = async (remainingAssets) => {
 };
 
 const run = async () => {
+  const fullMode = process.argv.includes('--full') || process.env.TURBORUST_BUNDLE_FULL_LIBRARY === '1';
   const metadataFile = pathUtil.join(import.meta.dirname, 'library-files.json');
-  const remainingAssets = JSON.parse(fs.readFileSync(metadataFile, 'utf-8'));
+  const allAssets = JSON.parse(fs.readFileSync(metadataFile, 'utf-8'));
+  const targetAssets = fullMode
+    ? allAssets
+    : allAssets.filter(asset => MINIMAL_DEFAULT_ASSET_MD5S.has(asset.md5));
 
   await fsPromises.mkdir(outDirectory, {
     recursive: true
   });
 
-  const concurrentFetches = 20;
-  await Promise.all(Array(concurrentFetches).fill().map(i => startDownloading(remainingAssets)));
+  // In minimal mode, prune any non-minimal files left over in dist-library-files
+  // so lightweight installers never accidentally bundle the full 40 MB pack.
+  if (!fullMode) {
+    const allowedFiles = new Set(
+      targetAssets.map(asset => `${asset.md5}${pathUtil.extname(asset.src)}.br`)
+    );
+    const existingFiles = await fsPromises.readdir(outDirectory);
+    let pruned = 0;
+    for (const file of existingFiles) {
+      if (!allowedFiles.has(file)) {
+        await fsPromises.rm(pathUtil.join(outDirectory, file), {force: true});
+        pruned++;
+      }
+    }
+    if (pruned > 0) {
+      console.log(`Pruned ${pruned} non-minimal library assets from dist-library-files/`);
+    }
+  }
 
-  console.log('Downloaded all library assets.');
+  const remainingAssets = targetAssets.slice();
+  const concurrentFetches = Math.min(20, Math.max(1, remainingAssets.length));
+  await Promise.all(Array(concurrentFetches).fill().map(() => startDownloading(remainingAssets)));
+
+  console.log(
+    fullMode
+      ? `Downloaded full library (${targetAssets.length} assets).`
+      : `Prepared minimal default library (${targetAssets.length} assets). Pass --full to download all ${allAssets.length} assets.`
+  );
 };
 
 run()

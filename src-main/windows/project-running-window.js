@@ -1,26 +1,8 @@
-const fsPromises = require('fs/promises');
-const path = require('path')
 const AbtractWindow = require('./abstract');
 const settings = require('../settings');
 const askForMediaAccess = require('../media-permissions');
 const SecurityPromptWindow = require('./security-prompt');
-
-const listLocalFiles = async () => {
-  const files = await fsPromises.readdir(path.join(__dirname, '../../dist-library-files/'));
-  return files.map(filename => filename.replace('.br', ''));
-};
-
-let cached = null;
-const listLocalFilesCached = () => {
-  if (!cached) {
-    cached = listLocalFiles()
-      .catch((error) => {
-        console.error(error);
-        return [];
-      });
-  }
-  return cached;
-};
+const offlineLibrary = require('../offline-library');
 
 /**
  * @param {string} url
@@ -110,12 +92,13 @@ class ProjectRunningWindow extends AbtractWindow {
       const match = parsed.href.match(/[0-9a-f]{32}\.\w{3}/i);
       if (match) {
         const md5ext = match[0];
-        return listLocalFilesCached().then((localLibraryFiles) => {
-          if (localLibraryFiles.includes(md5ext)) {
+        return offlineLibrary.hasLocalAsset(md5ext).then((existsLocally) => {
+          if (existsLocally) {
             return callback({
               redirectURL: `tw-library://./${md5ext}`
             });
           }
+          // Not installed locally: let scratch-storage fetch on-demand from Scratch CDN
           callback({});
         });
       }

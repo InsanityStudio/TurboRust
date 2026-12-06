@@ -6,6 +6,7 @@ const {getDist, getPlatform} = require('./platform');
 const packageJSON = require('../package.json');
 const assetStore = require('./asset-store');
 const nativeCore = require('./native-core');
+const offlineLibrary = require('./offline-library');
 
 /**
  * @typedef Metadata
@@ -573,14 +574,57 @@ const createTurboRustAssetHandler = () => async (request) => {
   }
 };
 
+const createLibraryProtocolHandler = (metadata) => {
+  const baseHeaders = getBaseProtocolHeaders(metadata);
+  return async (request) => {
+    try {
+      const parsedURL = new URL(request.url);
+      const md5ext = path.basename(decodeURIComponent(parsedURL.pathname));
+      const fileExtension = path.extname(md5ext);
+      const mimeType = MIME_TYPES.get(fileExtension);
+      if (!mimeType) {
+        return new Response('Invalid file extension', {status: 400, headers: baseHeaders});
+      }
+      await offlineLibrary.ensureIndexed();
+      const brotliPath = offlineLibrary.resolveLocalAssetBrotliPath(md5ext);
+      if (!brotliPath) {
+        return new Response('Library asset not found locally', {status: 404, headers: baseHeaders});
+      }
+      const brotliResponse = await net.fetch(nodeURL.pathToFileURL(brotliPath));
+      const brotliData = await brotliResponse.arrayBuffer();
+      const decompressed = await brotliDecompress(brotliData);
+      return new Response(decompressed, {
+        headers: {
+          ...baseHeaders,
+          'content-type': mimeType
+        }
+      });
+    } catch (error) {
+      console.error(error);
+      return new Response(createErrorPageHTML(request, error), {
+        status: 400,
+        headers: {
+          ...baseHeaders,
+          ...errorPageHeaders
+        }
+      });
+    }
+  };
+};
+
 app.whenReady().then(() => {
+  offlineLibrary.ensureIndexed();
   if (protocol.handle) {
     protocol.handle('turborust-asset', createTurboRustAssetHandler());
   }
   for (const [scheme, metadata] of Object.entries(FILE_SCHEMES)) {
     // Electron 22 (used by Windows 7/8/8.1 build) does not support protocol.handle() or new Response()
     if (protocol.handle) {
-      protocol.handle(scheme, createModernProtocolHandler(metadata));
+      if (scheme === 'tw-library') {
+        protocol.handle(scheme, createLibraryProtocolHandler(metadata));
+      } else {
+        protocol.handle(scheme, createModernProtocolHandler(metadata));
+      }
     } else {
       if (metadata.brotli) {
         protocol.registerBufferProtocol(scheme, createLegacyBrotliProtocolHandler(metadata));

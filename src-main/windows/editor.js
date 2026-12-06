@@ -23,6 +23,7 @@ const DocsWindow = require('./docs');
 const SecurityPromptWindow = require('./security-prompt');
 const nativeCore = require('../native-core');
 const assetStore = require('../asset-store');
+const offlineLibrary = require('../offline-library');
 
 const TYPE_FILE = 'file';
 const TYPE_URL = 'url';
@@ -642,6 +643,31 @@ class EditorWindow extends ProjectRunningWindow {
         title,
         data: new Uint8Array(projectBuffer.buffer, projectBuffer.byteOffset, projectBuffer.byteLength)
       };
+    });
+
+    const unsubscribeOfflineLibrary = offlineLibrary.subscribe((status) => {
+      if (!this.window.isDestroyed()) {
+        this.window.webContents.send('offline-library:progress', status);
+      }
+    });
+    this.window.on('closed', () => {
+      unsubscribeOfflineLibrary();
+    });
+
+    this.ipc.handle('offline-library:status', async () => {
+      return offlineLibrary.getStatus();
+    });
+
+    this.ipc.handle('offline-library:download', async () => {
+      return offlineLibrary.startDownload();
+    });
+
+    this.ipc.handle('offline-library:cancel', async () => {
+      return offlineLibrary.cancelDownload();
+    });
+
+    this.ipc.handle('offline-library:remove', async () => {
+      return offlineLibrary.removeOfflineLibrary();
     });
 
     this.ipc.on('set-locale', async (event, locale) => {
