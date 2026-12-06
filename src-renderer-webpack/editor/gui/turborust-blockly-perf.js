@@ -1366,37 +1366,114 @@ const attachWorkspaceHitListeners = (ScratchBlocks, workspace) => {
         };
     };
 
-    const wakeAtClientPoint = (clientX, clientY, pinLive) => {
+    const wakeEvt = (e) => {
+        if (!e || e._trRedispatched) return;
         if (!st.wasmIndex || !st.tileCanvas || st.tileCanvas.style.display === 'none') return;
-        const pt = clientToWs(clientX, clientY);
+        const pt = clientToWs(e.clientX, e.clientY);
         const hitSlot = st.wasmIndex.hit_test(pt.x, pt.y);
-        if (hitSlot >= 0) {
-            const entry = st.slots[hitSlot];
-            if (entry && entry.tileActive) {
-                wakeSlotToLiveSvg(workspace, hitSlot, pinLive);
-            } else if (entry && entry.isLazy) {
-                mountLazySlot(ScratchBlocks, workspace, hitSlot, false);
-                renderVisibleTiles(workspace, ScratchBlocks);
-            }
-        } else if (pinLive) {
+        if (hitSlot < 0) {
             // Clicked empty workspace background: unpin any previously pinned stacks so they can bake cleanly
             let unpinned = false;
             for (let i = 0; i < st.slots.length; i++) {
-                const e = st.slots[i];
-                if (e && e.pinnedLive) {
-                    e.pinnedLive = false;
+                const slotEntry = st.slots[i];
+                if (slotEntry && slotEntry.pinnedLive) {
+                    slotEntry.pinnedLive = false;
                     unpinned = true;
                 }
             }
             if (unpinned) {
                 scheduleTileBaking(workspace, ScratchBlocks);
             }
+            return;
+        }
+
+        const entry = st.slots[hitSlot];
+        if (!entry) return;
+
+        if (entry.tileActive) {
+            // Temporarily reattach to test whether the click actually hit a real block pixel
+            // or just empty background inside the stack's outer bounding box!
+            const blk = entry.block;
+            reattachBlockSvg(blk);
+            const svgRoot = blk && blk.getSvgRoot && blk.getSvgRoot();
+            if (svgRoot) svgRoot.style.display = '';
+            const realTarget = typeof document !== 'undefined' && document.elementFromPoint
+                ? document.elementFromPoint(e.clientX, e.clientY)
+                : null;
+            const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
+                ? realTarget.closest('g[data-id], .blocklyDraggable')
+                : null;
+
+            if (!hitBlockEl) {
+                // Clicked empty background inside AABB -> put stack right back into GPU tile so background drag never wakes it!
+                detachBlockSvg(blk);
+                return;
+            }
+
+            // Clicked directly on a real block inside the baked stack -> wake it & re-dispatch onto the real block
+            // so dragging a block out works on the VERY FIRST CLICK!
+            entry.tileActive = false;
+            entry.pinnedLive = true;
+            st.wasmIndex.set_cached_state(hitSlot, 0);
+            renderVisibleTiles(workspace, ScratchBlocks);
+
+            if (e.type === 'mousedown' || e.type === 'pointerdown' || e.type === 'contextmenu' || e.type === 'dblclick') {
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                try {
+                    const Cls = (e.type === 'pointerdown' && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
+                    const cloned = new Cls(e.type, {
+                        bubbles: true,
+                        cancelable: true,
+                        view: window,
+                        detail: e.detail,
+                        screenX: e.screenX,
+                        screenY: e.screenY,
+                        clientX: e.clientX,
+                        clientY: e.clientY,
+                        ctrlKey: e.ctrlKey,
+                        altKey: e.altKey,
+                        shiftKey: e.shiftKey,
+                        metaKey: e.metaKey,
+                        button: e.button,
+                        buttons: e.buttons,
+                        pointerId: e.pointerId,
+                        pointerType: e.pointerType,
+                        isPrimary: e.isPrimary
+                    });
+                    cloned._trRedispatched = true;
+                    realTarget.dispatchEvent(cloned);
+                } catch (_) {
+                    // Fallback: stack is now live for next interaction
+                }
+            }
+        } else if (entry.isLazy) {
+            mountLazySlot(ScratchBlocks, workspace, hitSlot, false);
+            renderVisibleTiles(workspace, ScratchBlocks);
+            const realTarget = typeof document !== 'undefined' && document.elementFromPoint
+                ? document.elementFromPoint(e.clientX, e.clientY)
+                : null;
+            const hitBlockEl = realTarget && typeof realTarget.closest === 'function'
+                ? realTarget.closest('g[data-id], .blocklyDraggable')
+                : null;
+            if (hitBlockEl && (e.type === 'mousedown' || e.type === 'pointerdown')) {
+                e.stopImmediatePropagation();
+                e.preventDefault();
+                try {
+                    const Cls = (e.type === 'pointerdown' && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
+                    const cloned = new Cls(e.type, {
+                        bubbles: true, cancelable: true, view: window, detail: e.detail,
+                        screenX: e.screenX, screenY: e.screenY, clientX: e.clientX, clientY: e.clientY,
+                        ctrlKey: e.ctrlKey, altKey: e.altKey, shiftKey: e.shiftKey, metaKey: e.metaKey,
+                        button: e.button, buttons: e.buttons, pointerId: e.pointerId, pointerType: e.pointerType, isPrimary: e.isPrimary
+                    });
+                    cloned._trRedispatched = true;
+                    realTarget.dispatchEvent(cloned);
+                } catch (_) {}
+            }
         }
     };
 
-    // Capture-phase click/pointerdown/contextmenu wakes ONLY the clicked stack's real SVG
-    // BEFORE Blockly handles the click (never waking giant stacks on passive mousemove hover!).
-    const wakeEvt = (e) => wakeAtClientPoint(e.clientX, e.clientY, true);
     parentSvg.addEventListener('mousedown', wakeEvt, true);
     parentSvg.addEventListener('pointerdown', wakeEvt, true);
     parentSvg.addEventListener('contextmenu', wakeEvt, true);
@@ -2368,10 +2445,17 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                         st.lastTranslateY = cy;
                         st.hasLastTranslate = true;
 
-                        // Keep comments (svgBubbleCanvas_) and any small unbaked live blocks moving smoothly in lockstep!
+                        // Keep comments (svgBubbleCanvas_), background dot grid, and any small unbaked live blocks moving smoothly in lockstep!
                         const transformStr = `translate(${cx},${cy}) scale(${ws.scale || 1})`;
                         if (ws.svgBlockCanvas_) ws.svgBlockCanvas_.setAttribute('transform', transformStr);
                         if (ws.svgBubbleCanvas_) ws.svgBubbleCanvas_.setAttribute('transform', transformStr);
+                        if (ws.grid_) {
+                            if (typeof ws.grid_._trOrigMoveTo === 'function') {
+                                ws.grid_._trOrigMoveTo.call(ws.grid_, cx, cy);
+                            } else if (typeof ws.grid_.moveTo === 'function') {
+                                ws.grid_.moveTo(cx, cy);
+                            }
+                        }
 
                         renderVisibleTiles(ws, ScratchBlocks, true);
                         if (typeof performance !== 'undefined' && typeof window !== 'undefined') {
