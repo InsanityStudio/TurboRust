@@ -501,6 +501,12 @@ runtimeFunctions.fastPenSetXY = `const fastPenSetXY = (t, nx, ny) => {
       if (!ps || !ps.penDown) {
         t.x = nx;
         t.y = ny;
+        if (rt.renderer && t.drawableID >= 0) {
+          const p = t._trPosBuf || (t._trPosBuf = [0, 0]);
+          p[0] = nx;
+          p[1] = ny;
+          rt.renderer.updateDrawablePosition(t.drawableID, p);
+        }
         return;
       }
       let skin = pen._trPenSkin;

@@ -277,6 +277,21 @@ const isStringProducingInput = (input) => {
     return false;
 };
 
+const describeStringInputReason = (input) => {
+    if (!input) return 'other';
+    const op = input.opcode;
+    if (op === InputOpcode.OP_JOIN) return 'join';
+    if (op === InputOpcode.OP_LETTER_OF) return 'letter';
+    if (op === InputOpcode.LOOKS_COSTUME_NAME) return 'costume_name';
+    if (op === InputOpcode.CAST_STRING) return 'cast_str';
+    if (op === InputOpcode.CONSTANT) {
+        const v = input.inputs && input.inputs.value;
+        if (typeof v === 'string' && v.trim() === '') return 'empty_str';
+        return `const(${String(v).slice(0, 8)})`;
+    }
+    return String(op);
+};
+
 /**
  * Pre-scans a procedure's IR stack to find which Scratch variables ever interact with
  * string expressions, so pure numeric variables stay in fast `f64` WASM registers while
@@ -284,41 +299,49 @@ const isStringProducingInput = (input) => {
  */
 const scanStringVars = (stack) => {
     const strVars = new Set();
-    const walkInput = (inp, expectStr) => {
+    const reasons = new Set();
+    const addStrVar = (variable, reason) => {
+        strVars.add(varKey(variable));
+        if (reason) reasons.add(reason);
+    };
+    const walkInput = (inp, expectStr, reason = '') => {
         if (!inp || !inp.inputs) return;
         const op = inp.opcode;
         const n = inp.inputs;
         if (op === InputOpcode.VAR_GET && expectStr && n.variable) {
-            strVars.add(varKey(n.variable));
+            addStrVar(n.variable, reason || 'expect_str');
             return;
         }
         if (op === InputOpcode.OP_JOIN) {
-            walkInput(n.left, true);
-            walkInput(n.right, true);
+            walkInput(n.left, true, 'join');
+            walkInput(n.right, true, 'join');
             return;
         }
         if (op === InputOpcode.OP_LETTER_OF) {
-            walkInput(n.string, true);
+            walkInput(n.string, true, 'letter');
             walkInput(n.letter, false);
             return;
         }
         if (op === InputOpcode.OP_LENGTH) {
-            walkInput(n.string, true);
+            walkInput(n.string, true, 'len');
             return;
         }
         if (op === InputOpcode.OP_CONTAINS) {
-            walkInput(n.string, true);
-            walkInput(n.contains, true);
+            walkInput(n.string, true, 'contains');
+            walkInput(n.contains, true, 'contains');
             return;
         }
         if (op === InputOpcode.OP_EQUALS) {
-            const anyStr = isStringProducingInput(n.left) || isStringProducingInput(n.right);
-            walkInput(n.left, anyStr);
-            walkInput(n.right, anyStr);
+            const leftStr = isStringProducingInput(n.left);
+            const rightStr = isStringProducingInput(n.right);
+            const anyStr = leftStr || rightStr;
+            const eqReason = anyStr ? `eq:${describeStringInputReason(leftStr ? n.left : n.right)}` : '';
+            walkInput(n.left, anyStr, eqReason);
+            walkInput(n.right, anyStr, eqReason);
             return;
         }
         if (op === InputOpcode.CAST_STRING) {
-            walkInput(n.target, true);
+            walkInput(n.target, true, 'cast_str');
             return;
         }
         for (const v of Object.values(n)) {
@@ -338,9 +361,9 @@ const scanStringVars = (stack) => {
             if (op === StackOpcode.VAR_SET && n.variable) {
                 const isStrVal = isStringProducingInput(n.value);
                 if (isStrVal) {
-                    strVars.add(varKey(n.variable));
+                    addStrVar(n.variable, `set:${describeStringInputReason(n.value)}`);
                 }
-                walkInput(n.value, isStrVal);
+                walkInput(n.value, isStrVal, isStrVal ? `set:${describeStringInputReason(n.value)}` : '');
             } else if (op === StackOpcode.CONTROL_IF_ELSE) {
                 walkInput(n.condition, false);
                 walkStack(n.whenTrue);
@@ -352,7 +375,7 @@ const scanStringVars = (stack) => {
                 walkInput(n.condition, false);
                 walkStack(n.do);
             } else if (op === StackOpcode.LOOKS_COSTUME_SET) {
-                walkInput(n.costume, isStringProducingInput(n.costume));
+                walkInput(n.costume, isStringProducingInput(n.costume), 'costume');
             } else {
                 for (const v of Object.values(n)) {
                     if (v && typeof v === 'object') {
@@ -365,6 +388,7 @@ const scanStringVars = (stack) => {
         }
     };
     walkStack(stack);
+    strVars._reasons = reasons;
     return strVars;
 };
 
@@ -1754,7 +1778,10 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         const strVarKeys = scanStringVars(script.stack);
         if (strVarKeys.size > 0) {
             if (script.stack.blocks.length >= 4 || numParams >= 2) {
-                recordJitRejected(procLabel, `str_vars(${strVarKeys.size})`);
+                const r = strVarKeys._reasons && strVarKeys._reasons.size > 0
+                    ? `:${Array.from(strVarKeys._reasons).slice(0, 3).join(',')}`
+                    : '';
+                recordJitRejected(procLabel, `str_vars(${strVarKeys.size}${r})`);
             }
             return null;
         }
