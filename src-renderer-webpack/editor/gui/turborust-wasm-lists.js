@@ -626,8 +626,8 @@ export const listGet = (list, idx) => {
 
 const jsArrayFind = (arr, item) => {
     const itemNumber = +item;
-    const itemString = ('' + item).toLowerCase();
     if (itemNumber !== itemNumber || (itemNumber === 0 && isNotActuallyZero(item))) {
+        const itemString = ('' + item).toLowerCase();
         for (let i = 0; i < arr.length; i++) {
             const value = arr[i];
             if (value === item || ('' + value).toLowerCase() === itemString) {
@@ -636,10 +636,16 @@ const jsArrayFind = (arr, item) => {
         }
         return -1;
     }
+    let itemString = null;
     for (let i = 0; i < arr.length; i++) {
         const value = arr[i];
+        if (typeof value === 'number') {
+            if (value === itemNumber) return i;
+            continue;
+        }
         const n = +value;
         if (n !== n || (n === 0 && isNotActuallyZero(value))) {
+            if (itemString === null) itemString = ('' + item).toLowerCase();
             if (('' + value).toLowerCase() === itemString) {
                 return i;
             }
@@ -719,8 +725,8 @@ export const listFind0 = (list, item) => {
             const mutated = list._trMutated !== 0;
             list._trMutated = 0;
             const res = store.index_of_synced_by_handle(list._trHandle, list._trLen, mutated, n);
-            // Building the adaptive hash index may grow Wasm linear memory; rebind views immediately.
-            checkWasmBufferGrowth();
+            // Building the adaptive hash index may grow Wasm linear memory; rebind views only if detached.
+            if (list._trF64.length === 0) checkWasmBufferGrowth();
             return res;
         }
 
@@ -728,7 +734,7 @@ export const listFind0 = (list, item) => {
             return lookupJsSearchIndex(list, item);
         }
         list._trJsSearchStreak++;
-        if (list._trJsSearchStreak >= 6 && list._trJsValue.length >= 16) {
+        if (list._trJsSearchStreak >= 16 && list._trJsValue.length >= 64) {
             buildJsSearchIndex(list);
             return lookupJsSearchIndex(list, item);
         }

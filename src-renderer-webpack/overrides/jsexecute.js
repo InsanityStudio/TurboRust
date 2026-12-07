@@ -285,9 +285,12 @@ baseRuntime += `const isNotActuallyZero = val => {
  * @returns {boolean} true if v1 is equal to v2
  */
 baseRuntime += `const compareEqualSlow = (v1, v2) => {
+    if (v1 === '') return v2 === '';
+    if (v2 === '') return false;
     const n1 = +v1;
-    if (n1 !== n1 || (n1 === 0 && isNotActuallyZero(v1))) return ('' + v1).toLowerCase() === ('' + v2).toLowerCase();
     const n2 = +v2;
+    if (n1 !== 0 && n2 !== 0 && n1 === n1 && n2 === n2) return n1 === n2;
+    if (n1 !== n1 || (n1 === 0 && isNotActuallyZero(v1))) return ('' + v1).toLowerCase() === ('' + v2).toLowerCase();
     if (n2 !== n2 || (n2 === 0 && isNotActuallyZero(v2))) return ('' + v1).toLowerCase() === ('' + v2).toLowerCase();
     return n1 === n2;
 };
@@ -308,8 +311,11 @@ baseRuntime += `const listFind = (list, item) => globalState.fastLists.listFind0
  * @returns {boolean} true if v1 is greater than v2
  */
 runtimeFunctions.compareGreaterThan = `const compareGreaterThanSlow = (v1, v2) => {
+    if (v1 === '') return false;
+    if (v2 === '') return true;
     let n1 = +v1;
     let n2 = +v2;
+    if (n1 !== 0 && n2 !== 0 && n1 === n1 && n2 === n2) return n1 > n2;
     if (n1 === 0 && isNotActuallyZero(v1)) {
         n1 = NaN;
     } else if (n2 === 0 && isNotActuallyZero(v2)) {
@@ -331,8 +337,11 @@ const compareGreaterThan = (v1, v2) => typeof v1 === 'number' && typeof v2 === '
  * @returns {boolean} true if v1 is less than v2
  */
 runtimeFunctions.compareLessThan = `const compareLessThanSlow = (v1, v2) => {
+    if (v2 === '') return false;
+    if (v1 === '') return true;
     let n1 = +v1;
     let n2 = +v2;
+    if (n1 !== 0 && n2 !== 0 && n1 === n1 && n2 === n2) return n1 < n2;
     if (n1 === 0 && isNotActuallyZero(v1)) {
         n1 = NaN;
     } else if (n2 === 0 && isNotActuallyZero(v2)) {

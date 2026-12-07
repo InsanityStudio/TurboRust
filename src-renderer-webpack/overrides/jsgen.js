@@ -264,10 +264,10 @@ class JSGenerator {
             if (environment.supportsNullishCoalescing) {
                 if (node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
                     this.usesListTemp = true;
-                    return `((lt = ${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1) >= 0 && lt < ${list}._trLen ? (lt < ${list}._trF64.length ? ${list}._trF64[lt] : listGet(${list}, lt + 1)) : (${list}._trLen < 0 ? (${list}._trJsValue[lt] ?? "") : ""))`;
+                    return `((lt = ${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1), ${list}._trLen < 0 ? (${list}._trJsValue[lt] ?? "") : (lt >= 0 && lt < ${list}._trLen ? (${list}._trF64[lt] ?? listGet(${list}, lt + 1)) : ""))`;
                 }
                 if (node.index.isConstant('last')) {
-                    return `(${list}._trLen > 0 ? (${list}._trLen <= ${list}._trF64.length ? ${list}._trF64[${list}._trLen - 1] : listGet(${list}, "last")) : (${list}._trLen < 0 ? (${list}._trJsValue[${list}._trJsValue.length - 1] ?? "") : ""))`;
+                    return `(${list}._trLen < 0 ? (${list}._trJsValue[${list}._trJsValue.length - 1] ?? "") : (${list}._trLen > 0 ? (${list}._trF64[${list}._trLen - 1] ?? listGet(${list}, "last")) : ""))`;
                 }
             }
             return `listGet(${list}, ${this.descendInput(node.index)})`;
