@@ -69,6 +69,7 @@ impl<'a> Codegen<'a> {
         self.line("pub mouse_x: f64,");
         self.line("pub mouse_y: f64,");
         self.line("pub mouse_down: bool,");
+        self.line("pub keys_down: [bool; 256],");
         for v in self.analyzed.vars.values() {
             let ty = match v.ty {
                 VarType::F64 => "f64",
@@ -120,6 +121,7 @@ impl<'a> Codegen<'a> {
         self.line("mouse_x: 0.0,");
         self.line("mouse_y: 0.0,");
         self.line("mouse_down: false,");
+        self.line("keys_down: [false; 256],");
         for v in self.analyzed.vars.values() {
             let init_expr = match v.ty {
                 VarType::F64 => fmt_f64(json_to_f64(&v.init)),
@@ -249,6 +251,51 @@ impl<'a> Codegen<'a> {
         self.line("_ => {}");
         self.indent -= 1;
         self.line("}");
+        self.indent -= 1;
+        self.line("}\n");
+
+        self.line("pub fn is_key_pressed(&self, key: &str) -> bool {");
+        self.indent += 1;
+        self.line("if key.eq_ignore_ascii_case(\"any\") {");
+        self.indent += 1;
+        self.line("return self.keys_down.iter().any(|&b| b);");
+        self.indent -= 1;
+        self.line("}");
+        self.line("if let Some(vk) = scratch_key_to_vk(key) {");
+        self.indent += 1;
+        self.line("self.keys_down[vk as usize]");
+        self.indent -= 1;
+        self.line("} else { false }");
+        self.indent -= 1;
+        self.line("}\n");
+
+        self.line("pub fn trigger_key_hat(&mut self, key: &str) {");
+        self.indent += 1;
+        self.line("let k = key.to_ascii_lowercase();");
+        self.line("match k.as_str() {");
+        self.indent += 1;
+        for (kname, hat_indices) in &self.analyzed.key_hats {
+            if kname == "any" { continue; }
+            let mut calls = String::new();
+            for &h_idx in hat_indices {
+                let _ = write!(calls, "if !self.stopped {{ self.{}(); }} ", self.analyzed.hats[h_idx].fn_name);
+                if hat_loops[h_idx].is_some() {
+                    let _ = write!(calls, "self.active_hats[{h_idx}] = true; ");
+                }
+            }
+            self.line(&format!("{:?} => {{ {} }}", kname, calls));
+        }
+        self.line("_ => {}");
+        self.indent -= 1;
+        self.line("}");
+        if let Some(any_hats) = self.analyzed.key_hats.get("any") {
+            for &h_idx in any_hats {
+                self.line(&format!("if !self.stopped {{ self.{}(); }}", self.analyzed.hats[h_idx].fn_name));
+                if hat_loops[h_idx].is_some() {
+                    self.line(&format!("self.active_hats[{h_idx}] = true;"));
+                }
+            }
+        }
         self.indent -= 1;
         self.line("}\n");
 
@@ -398,6 +445,7 @@ fn run_main() {
     let mut bench_ticks: u64 = 1;
     let mut print_vars = false;
     let mut verbose_ticks = false;
+    let mut window_mode = false;
     let mut dump_ppm: Option<String> = None;
     let mut click_xy: Option<(f64, f64)> = None;
 
@@ -428,6 +476,10 @@ fn run_main() {
                 verbose_ticks = true;
                 i += 1;
             }
+            "--window" => {
+                window_mode = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
@@ -435,10 +487,85 @@ fn run_main() {
     let t_load = std::time::Instant::now();
     let mut state = Box::new(ProjectState::new());
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-    state.forever_limit = bench_ticks;
+    state.forever_limit = if window_mode { 1 } else { bench_ticks };
     let t_init = std::time::Instant::now();
     state.run_green_flag();
     let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+
+    if window_mode {
+        #[cfg(windows)]
+        {
+            let Some(mut win) = win32_window::Win32Window::create("TurboRust Native", 960, 720) else {
+                eprintln!("Failed to create native Win32 window.");
+                return;
+            };
+            let mut fb = vec![0x00FF_FFFFu32; 480 * 360];
+            let mut pressed_vks: Vec<u8> = Vec::with_capacity(16);
+            let mut last_lines: u64 = u64::MAX;
+            let mut last_title_update = std::time::Instant::now();
+            let mut title_frames: u64 = 0;
+            let mut accum_logic_ms: f64 = 0.0;
+            let mut accum_raster_ms: f64 = 0.0;
+
+            while win.poll_events(
+                &mut state.mouse_x,
+                &mut state.mouse_y,
+                &mut state.mouse_down,
+                &mut state.keys_down,
+                &mut pressed_vks,
+            ) {
+                for vk in pressed_vks.drain(..) {
+                    let k = vk_to_scratch_key(vk);
+                    if !k.is_empty() {
+                        state.trigger_key_hat(k);
+                    }
+                }
+                let t_step = std::time::Instant::now();
+                if !state.stopped {
+                    state.step_frame();
+                }
+                let logic_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+
+                let t_rast = std::time::Instant::now();
+                if state.pen.total_lines_ever != last_lines {
+                    state.pen.rasterize_bgra(&mut fb);
+                    last_lines = state.pen.total_lines_ever;
+                }
+                win.present(&fb);
+                let raster_ms = t_rast.elapsed().as_secs_f64() * 1000.0;
+
+                title_frames += 1;
+                accum_logic_ms += logic_ms;
+                accum_raster_ms += raster_ms;
+
+                let elapsed_title = last_title_update.elapsed().as_secs_f64();
+                if elapsed_title >= 0.25 {
+                    let fps = title_frames as f64 / elapsed_title;
+                    let avg_logic = accum_logic_ms / title_frames as f64;
+                    let avg_raster = accum_raster_ms / title_frames as f64;
+                    let title = format!(
+                        "TurboRust Native | {:.1} FPS | logic {:.1} ms + raster {:.1} ms | pen {}",
+                        fps, avg_logic, avg_raster, state.pen.lines.len()
+                    );
+                    win.set_title(&title);
+                    last_title_update = std::time::Instant::now();
+                    title_frames = 0;
+                    accum_logic_ms = 0.0;
+                    accum_raster_ms = 0.0;
+                }
+
+                if logic_ms + raster_ms < 2.0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("--window is currently implemented for Windows (Win32). Use --bench-ticks / --dump-ppm on this OS.");
+            return;
+        }
+    }
 
     let t0 = std::time::Instant::now();
     for tick in 0..bench_ticks {
@@ -1220,6 +1347,10 @@ fn run_main() {
                         if let Some(f) = b.fields.get("KEY_OPTION") {
                             return format!("{:?}.to_string()", f.value);
                         }
+                    } else if b.opcode == "sensing_touchingobjectmenu" {
+                        if let Some(f) = b.fields.get("TOUCHINGOBJECTMENU") {
+                            return format!("{:?}.to_string()", f.value);
+                        }
                     }
                 }
                 format!("({}).to_str()", self.emit_val(t_idx, target, input, arg_map))
@@ -1320,6 +1451,26 @@ fn run_main() {
                         "false".to_string()
                     }
                     "sensing_mousedown" => "self.mouse_down".to_string(),
+                    "sensing_keypressed" => {
+                        let k = self.emit_str(
+                            t_idx,
+                            target,
+                            b.inputs.get("KEY_OPTION").unwrap_or(&Sb3Input::Empty),
+                            arg_map,
+                        );
+                        format!("self.is_key_pressed(&({k}))")
+                    }
+                    "sensing_touchingobject" => {
+                        let obj = self.emit_str(
+                            t_idx,
+                            target,
+                            b.inputs.get("TOUCHINGOBJECTMENU").unwrap_or(&Sb3Input::Empty),
+                            arg_map,
+                        );
+                        format!(
+                            "{{ let _o = {obj}; if _o == \"_mouse_\" {{ (self.mouse_x - self.targets[{t_idx}].x).abs() <= 24.0 && (self.mouse_y - self.targets[{t_idx}].y).abs() <= 24.0 }} else if _o == \"_edge_\" {{ self.targets[{t_idx}].x.abs() >= 240.0 || self.targets[{t_idx}].y.abs() >= 180.0 }} else {{ false }} }}"
+                        )
+                    }
                     "argument_reporter_boolean" | "argument_reporter_string_number" => {
                         if let Some(name) = b.fields.get("VALUE").map(|f| f.value.as_str()) {
                             if let Some(pname) = arg_map.get(name) {

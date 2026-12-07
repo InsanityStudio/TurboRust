@@ -485,38 +485,104 @@ impl PenBuffer {
         self.total_lines_ever += 1;
     }
 
-    /// Rasterize current pen lines onto a 480x360 RGB PPM image for visual verification.
-    pub fn write_ppm(&self, path: &str) -> std::io::Result<()> {
-        const W: usize = 480;
-        const H: usize = 360;
-        let mut fb = vec![255u8; W * H * 3];
+    /// Fast software rasterizer into a 480x360 BGRA (0x00RRGGBB) framebuffer for native window blitting.
+    pub fn rasterize_bgra(&self, fb: &mut [u32]) {
+        const W: i32 = 480;
+        const H: i32 = 360;
+        if fb.len() < (W * H) as usize { return; }
+        fb[..(W * H) as usize].fill(0x00FF_FFFF);
         for l in &self.lines {
+            let a = l.rgba[3] as u32;
+            if a == 0 { continue; }
+            let col = ((l.rgba[0] as u32) << 16) | ((l.rgba[1] as u32) << 8) | (l.rgba[2] as u32);
             let x0 = l.x0 + 240.0;
             let y0 = 180.0 - l.y0;
             let x1 = l.x1 + 240.0;
             let y1 = 180.0 - l.y1;
             let dx = x1 - x0;
             let dy = y1 - y0;
-            let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
-            let r = (l.diameter * 0.5).max(0.5) as i32;
-            for s in 0..=steps {
-                let t = s as f32 / steps as f32;
-                let cx = (x0 + dx * t).round() as i32;
-                let cy = (y0 + dy * t).round() as i32;
-                for oy in -r..=r {
-                    let py = cy + oy;
-                    if py < 0 || py >= H as i32 { continue; }
-                    for ox in -r..=r {
-                        if ox * ox + oy * oy > r * r + 1 { continue; }
-                        let px = cx + ox;
-                        if px < 0 || px >= W as i32 { continue; }
-                        let idx = (py as usize * W + px as usize) * 3;
-                        fb[idx] = l.rgba[0];
-                        fb[idx + 1] = l.rgba[1];
-                        fb[idx + 2] = l.rgba[2];
+            let dist = dx.abs().max(dy.abs());
+            let steps = dist.ceil().max(1.0) as usize;
+            let inv_steps = 1.0 / (steps as f32);
+            let r = (l.diameter * 0.5).floor() as i32;
+            if r <= 0 && a == 255 {
+                let step_x = dx * inv_steps;
+                let step_y = dy * inv_steps;
+                let mut fx = x0;
+                let mut fy = y0;
+                for _ in 0..=steps {
+                    let px = fx.round() as i32;
+                    let py = fy.round() as i32;
+                    if px >= 0 && px < W && py >= 0 && py < H {
+                        fb[(py * W + px) as usize] = col;
                     }
+                    fx += step_x;
+                    fy += step_y;
+                }
+            } else {
+                let r2 = r * r + 1;
+                let step_x = dx * inv_steps;
+                let step_y = dy * inv_steps;
+                let mut fx = x0;
+                let mut fy = y0;
+                for _ in 0..=steps {
+                    let cx = fx.round() as i32;
+                    let cy = fy.round() as i32;
+                    let y_lo = (cy - r).max(0);
+                    let y_hi = (cy + r).min(H - 1);
+                    let x_lo = (cx - r).max(0);
+                    let x_hi = (cx + r).min(W - 1);
+                    if a == 255 {
+                        for py in y_lo..=y_hi {
+                            let oy = py - cy;
+                            let oy2 = oy * oy;
+                            let row = (py * W) as usize;
+                            for px in x_lo..=x_hi {
+                                let ox = px - cx;
+                                if ox * ox + oy2 <= r2 {
+                                    fb[row + px as usize] = col;
+                                }
+                            }
+                        }
+                    } else {
+                        let inv_a = 255 - a;
+                        let sr = l.rgba[0] as u32 * a;
+                        let sg = l.rgba[1] as u32 * a;
+                        let sb = l.rgba[2] as u32 * a;
+                        for py in y_lo..=y_hi {
+                            let oy = py - cy;
+                            let oy2 = oy * oy;
+                            let row = (py * W) as usize;
+                            for px in x_lo..=x_hi {
+                                let ox = px - cx;
+                                if ox * ox + oy2 <= r2 {
+                                    let dst = fb[row + px as usize];
+                                    let dr = (((dst >> 16) & 0xFF) * inv_a + sr) >> 8;
+                                    let dg = (((dst >> 8) & 0xFF) * inv_a + sg) >> 8;
+                                    let db = ((dst & 0xFF) * inv_a + sb) >> 8;
+                                    fb[row + px as usize] = (dr << 16) | (dg << 8) | db;
+                                }
+                            }
+                        }
+                    }
+                    fx += step_x;
+                    fy += step_y;
                 }
             }
+        }
+    }
+
+    /// Rasterize current pen lines onto a 480x360 RGB PPM image for visual verification.
+    pub fn write_ppm(&self, path: &str) -> std::io::Result<()> {
+        const W: usize = 480;
+        const H: usize = 360;
+        let mut bgra = vec![0x00FF_FFFFu32; W * H];
+        self.rasterize_bgra(&mut bgra);
+        let mut fb = vec![0u8; W * H * 3];
+        for (i, &px) in bgra.iter().enumerate() {
+            fb[i * 3] = ((px >> 16) & 0xFF) as u8;
+            fb[i * 3 + 1] = ((px >> 8) & 0xFF) as u8;
+            fb[i * 3 + 2] = (px & 0xFF) as u8;
         }
         use std::io::Write;
         let mut f = std::fs::File::create(path)?;
@@ -706,6 +772,396 @@ impl<'a> BlobReader<'a> {
             }
         }
         out
+    }
+}
+
+#[inline]
+pub fn scratch_key_to_vk(key: &str) -> Option<u8> {
+    let k = key.trim();
+    if k.len() == 1 {
+        let b = k.as_bytes()[0].to_ascii_uppercase();
+        if (b'A'..=b'Z').contains(&b) || (b'0'..=b'9').contains(&b) {
+            return Some(b);
+        }
+        return match b {
+            b' ' => Some(0x20),
+            b'-' => Some(0xBD),
+            b'=' => Some(0xBB),
+            b'[' => Some(0xDB),
+            b']' => Some(0xDD),
+            b';' => Some(0xBA),
+            b'\'' => Some(0xDE),
+            b',' => Some(0xBC),
+            b'.' => Some(0xBE),
+            b'/' => Some(0xBF),
+            b'`' => Some(0xC0),
+            _ => None,
+        };
+    }
+    match k.to_ascii_lowercase().as_str() {
+        "space" => Some(0x20),
+        "left arrow" => Some(0x25),
+        "up arrow" => Some(0x26),
+        "right arrow" => Some(0x27),
+        "down arrow" => Some(0x28),
+        "enter" => Some(0x0D),
+        "escape" | "esc" => Some(0x1B),
+        "backspace" => Some(0x08),
+        "tab" => Some(0x09),
+        "shift" => Some(0x10),
+        "control" | "ctrl" => Some(0x11),
+        "alt" => Some(0x12),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn vk_to_scratch_key(vk: u8) -> &'static str {
+    match vk {
+        0x20 => "space",
+        0x25 => "left arrow",
+        0x26 => "up arrow",
+        0x27 => "right arrow",
+        0x28 => "down arrow",
+        0x0D => "enter",
+        0x1B => "escape",
+        0x08 => "backspace",
+        0x09 => "tab",
+        0x10 => "shift",
+        0x11 => "control",
+        0x12 => "alt",
+        b'0' => "0", b'1' => "1", b'2' => "2", b'3' => "3", b'4' => "4",
+        b'5' => "5", b'6' => "6", b'7' => "7", b'8' => "8", b'9' => "9",
+        b'A' => "a", b'B' => "b", b'C' => "c", b'D' => "d", b'E' => "e",
+        b'F' => "f", b'G' => "g", b'H' => "h", b'I' => "i", b'J' => "j",
+        b'K' => "k", b'L' => "l", b'M' => "m", b'N' => "n", b'O' => "o",
+        b'P' => "p", b'Q' => "q", b'R' => "r", b'S' => "s", b'T' => "t",
+        b'U' => "u", b'V' => "v", b'W' => "w", b'X' => "x", b'Y' => "y",
+        b'Z' => "z",
+        _ => "",
+    }
+}
+
+#[cfg(windows)]
+pub mod win32_window {
+    use std::ffi::c_void;
+
+    const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const CW_USEDEFAULT: i32 = -2147483648;
+    const PM_REMOVE: u32 = 0x0001;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_QUIT: u32 = 0x0012;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const DIB_RGB_COLORS: u32 = 0;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const IDC_ARROW: usize = 32512;
+
+    #[repr(C)]
+    struct WNDCLASSW {
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        h_br_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct MSG {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: POINT,
+    }
+
+    #[repr(C)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BITMAPINFO {
+        bmi_header: BITMAPINFOHEADER,
+        bmi_colors: [u32; 1],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(wc: *const WNDCLASSW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut c_void,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn PeekMessageW(msg: *mut MSG, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+        fn TranslateMessage(msg: *const MSG) -> i32;
+        fn DispatchMessageW(msg: *const MSG) -> isize;
+        fn PostQuitMessage(code: i32);
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
+        fn GetClientRect(hwnd: isize, rect: *mut RECT) -> i32;
+        fn AdjustWindowRect(rect: *mut RECT, style: u32, menu: i32) -> i32;
+        fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
+        fn LoadCursorW(instance: isize, name: *const u16) -> isize;
+        fn SetCapture(hwnd: isize) -> isize;
+        fn ReleaseCapture() -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn StretchDIBits(
+            hdc: isize,
+            x_dest: i32,
+            y_dest: i32,
+            dest_w: i32,
+            dest_h: i32,
+            x_src: i32,
+            y_src: i32,
+            src_w: i32,
+            src_h: i32,
+            bits: *const c_void,
+            bmi: *const BITMAPINFO,
+            usage: u32,
+            rop: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+        match msg {
+            WM_CLOSE | WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub struct Win32Window {
+        hwnd: isize,
+        hdc: isize,
+        bmi: BITMAPINFO,
+    }
+
+    impl Win32Window {
+        pub fn create(title: &str, client_w: i32, client_h: i32) -> Option<Self> {
+            unsafe {
+                let h_instance = GetModuleHandleW(std::ptr::null());
+                let class_name = to_wide("TurboRustNativeWindow");
+                let title_w = to_wide(title);
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfn_wnd_proc: wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance,
+                    h_icon: 0,
+                    h_cursor: LoadCursorW(0, IDC_ARROW as *const u16),
+                    h_br_background: 0,
+                    lpsz_menu_name: std::ptr::null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                };
+                RegisterClassW(&wc);
+                let mut rect = RECT { left: 0, top: 0, right: client_w, bottom: client_h };
+                AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title_w.as_ptr(),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    0,
+                    0,
+                    h_instance,
+                    std::ptr::null_mut(),
+                );
+                if hwnd == 0 {
+                    return None;
+                }
+                let hdc = GetDC(hwnd);
+                let bmi = BITMAPINFO {
+                    bmi_header: BITMAPINFOHEADER {
+                        bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        bi_width: 480,
+                        bi_height: -360, // top-down DIB
+                        bi_planes: 1,
+                        bi_bit_count: 32,
+                        bi_compression: 0,
+                        bi_size_image: 0,
+                        bi_x_pels_per_meter: 0,
+                        bi_y_pels_per_meter: 0,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    bmi_colors: [0],
+                };
+                Some(Self { hwnd, hdc, bmi })
+            }
+        }
+
+        pub fn set_title(&self, title: &str) {
+            let w = to_wide(title);
+            unsafe {
+                SetWindowTextW(self.hwnd, w.as_ptr());
+            }
+        }
+
+        fn map_mouse(&self, lparam: isize, mouse_x: &mut f64, mouse_y: &mut f64) {
+            let px = (lparam & 0xFFFF) as i16 as f64;
+            let py = ((lparam >> 16) & 0xFFFF) as i16 as f64;
+            let mut rect = RECT { left: 0, top: 0, right: 960, bottom: 720 };
+            unsafe { GetClientRect(self.hwnd, &mut rect); }
+            let cw = (rect.right - rect.left).max(1) as f64;
+            let ch = (rect.bottom - rect.top).max(1) as f64;
+            *mouse_x = ((px / cw) * 480.0 - 240.0).clamp(-240.0, 240.0);
+            *mouse_y = (180.0 - (py / ch) * 360.0).clamp(-180.0, 180.0);
+        }
+
+        pub fn poll_events(
+            &mut self,
+            mouse_x: &mut f64,
+            mouse_y: &mut f64,
+            mouse_down: &mut bool,
+            keys_down: &mut [bool; 256],
+            pressed_vks: &mut Vec<u8>,
+        ) -> bool {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_QUIT {
+                        return false;
+                    }
+                    match msg.message {
+                        WM_MOUSEMOVE => self.map_mouse(msg.l_param, mouse_x, mouse_y),
+                        WM_LBUTTONDOWN => {
+                            self.map_mouse(msg.l_param, mouse_x, mouse_y);
+                            *mouse_down = true;
+                            SetCapture(self.hwnd);
+                        }
+                        WM_LBUTTONUP => {
+                            self.map_mouse(msg.l_param, mouse_x, mouse_y);
+                            *mouse_down = false;
+                            ReleaseCapture();
+                        }
+                        WM_KEYDOWN | WM_SYSKEYDOWN => {
+                            let vk = (msg.w_param & 0xFF) as usize;
+                            keys_down[vk] = true;
+                            pressed_vks.push(vk as u8);
+                        }
+                        WM_KEYUP | WM_SYSKEYUP => {
+                            let vk = (msg.w_param & 0xFF) as usize;
+                            keys_down[vk] = false;
+                        }
+                        WM_MOUSEWHEEL => {
+                            let delta = ((msg.w_param >> 16) & 0xFFFF) as i16;
+                            if delta > 0 {
+                                pressed_vks.push(0x26); // up arrow
+                            } else if delta < 0 {
+                                pressed_vks.push(0x28); // down arrow
+                            }
+                        }
+                        _ => {}
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            true
+        }
+
+        pub fn present(&mut self, fb: &[u32]) {
+            unsafe {
+                let mut rect = RECT { left: 0, top: 0, right: 960, bottom: 720 };
+                GetClientRect(self.hwnd, &mut rect);
+                let cw = (rect.right - rect.left).max(1);
+                let ch = (rect.bottom - rect.top).max(1);
+                StretchDIBits(
+                    self.hdc,
+                    0,
+                    0,
+                    cw,
+                    ch,
+                    0,
+                    0,
+                    480,
+                    360,
+                    fb.as_ptr() as *const c_void,
+                    &self.bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
+    }
+
+    impl Drop for Win32Window {
+        fn drop(&mut self) {
+            unsafe {
+                if self.hdc != 0 {
+                    ReleaseDC(self.hwnd, self.hdc);
+                }
+            }
+        }
     }
 }
 "#;

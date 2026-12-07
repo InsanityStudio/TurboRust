@@ -43,6 +43,7 @@ fn run_cli() {
     let mut bench_ticks: u64 = 1;
     let mut opt_level: String = "2".to_string();
     let mut dump_ppm: Option<String> = None;
+    let mut window_mode = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -58,6 +59,12 @@ fn run_cli() {
             "--run" => {
                 do_build = true;
                 do_run = true;
+                i += 1;
+            }
+            "--window" => {
+                do_build = true;
+                do_run = true;
+                window_mode = true;
                 i += 1;
             }
             "--bench-ticks" if i + 1 < args.len() => {
@@ -149,6 +156,8 @@ fn run_cli() {
         println!("Compiling with rustc -C opt-level={opt_level} -C codegen-units=16 ...");
         let t0 = std::time::Instant::now();
         let status = Command::new("rustc")
+            .arg("--edition")
+            .arg("2021")
             .arg("--crate-name")
             .arg("turborust_project")
             .arg("-C")
@@ -177,9 +186,13 @@ fn run_cli() {
                 bin_path.clone()
             };
             let mut cmd = Command::new(&exec_path);
-            cmd.arg("--bench-ticks").arg(bench_ticks.to_string());
-            if let Some(ref ppm) = dump_ppm {
-                cmd.arg("--dump-ppm").arg(ppm);
+            if window_mode {
+                cmd.arg("--window");
+            } else {
+                cmd.arg("--bench-ticks").arg(bench_ticks.to_string());
+                if let Some(ref ppm) = dump_ppm {
+                    cmd.arg("--dump-ppm").arg(ppm);
+                }
             }
             let status = cmd.status().expect("Failed to execute native binary");
             if !status.success() {

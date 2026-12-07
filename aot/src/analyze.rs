@@ -63,6 +63,7 @@ pub struct HatInfo {
 pub enum HatKind {
     GreenFlag,
     Broadcast(String), // lowercased broadcast name
+    KeyPressed(String), // lowercased Scratch key name
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +92,7 @@ pub struct AnalyzedProject {
     pub proc_by_code: BTreeMap<(usize, String), usize>, // (target_idx, proccode) -> proc idx
     pub hats: Vec<HatInfo>,
     pub broadcasts: BTreeMap<String, Vec<usize>>, // lowercased msg -> vec of hat indices
+    pub key_hats: BTreeMap<String, Vec<usize>>,   // lowercased key -> vec of hat indices
     pub stage_idx: usize,
     pub report: AnalysisReport,
 }
@@ -380,6 +382,7 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
     let mut proc_by_code = BTreeMap::new();
     let mut hats = Vec::new();
     let mut broadcasts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut key_hats: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut unsupported_opcodes: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_blocks = 0usize;
 
@@ -437,6 +440,21 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
                     });
                     broadcasts.entry(msg).or_default().push(h_idx);
                 }
+                "event_whenkeypressed" => {
+                    let key = block
+                        .fields
+                        .get("KEY_OPTION")
+                        .map(|f| f.value.to_lowercase())
+                        .unwrap_or_default();
+                    let h_idx = hats.len();
+                    hats.push(HatInfo {
+                        fn_name: format!("hat_key_{h_idx}"),
+                        target_idx: t_idx,
+                        kind: HatKind::KeyPressed(key.clone()),
+                        first_block: block.next.clone(),
+                    });
+                    key_hats.entry(key).or_default().push(h_idx);
+                }
                 _ => {}
             }
         }
@@ -450,7 +468,10 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
         .iter()
         .filter(|h| matches!(h.kind, HatKind::GreenFlag))
         .count();
-    let broadcast_hats = hats.len() - green_flag_hats;
+    let broadcast_hats = hats
+        .iter()
+        .filter(|h| matches!(h.kind, HatKind::Broadcast(_)))
+        .count();
 
     let report = AnalysisReport {
         total_targets: proj.targets.len(),
@@ -476,6 +497,7 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
         proc_by_code,
         hats,
         broadcasts,
+        key_hats,
         stage_idx,
         report,
     }
@@ -621,7 +643,11 @@ pub fn is_supported_opcode(op: &str) -> bool {
             | "sensing_mousex"
             | "sensing_mousey"
             | "sensing_dayssince2000"
+            | "sensing_current"
+            | "sensing_touchingobject"
+            | "sensing_touchingobjectmenu"
             | "sensing_of"
             | "sensing_of_object_menu"
+            | "event_whenkeypressed"
     )
 }
