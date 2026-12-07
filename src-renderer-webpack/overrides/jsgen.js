@@ -424,20 +424,6 @@ class JSGenerator {
                     return `((t = (${this.descendInput(node.left)}) % ${c}) < 0 ? t + ${c} : t)`;
                 }
             }
-            const rOp = node.right.opcode;
-            const rInner = rOp === InputOpcode.CAST_NUMBER && node.right.inputs && node.right.inputs.target
-                ? node.right.inputs.target.opcode
-                : null;
-            if (
-                rOp === InputOpcode.VAR_GET ||
-                rOp === InputOpcode.PROCEDURE_ARGUMENT ||
-                rInner === InputOpcode.VAR_GET ||
-                rInner === InputOpcode.PROCEDURE_ARGUMENT
-            ) {
-                this.usesTemporaryLocal = true;
-                const r = this.descendInput(node.right);
-                return `((t = (${this.descendInput(node.left)}) % (${r})) !== 0 && ((t < 0) !== ((${r}) < 0)) ? t + (${r}) : t)`;
-            }
             return `mod(${this.descendInput(node.left)}, ${this.descendInput(node.right)})`;
         }
         case InputOpcode.OP_MULTIPLY:
