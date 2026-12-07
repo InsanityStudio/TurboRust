@@ -782,6 +782,7 @@ const api = {
     isWasmReady,
     getFastListStore,
     getWasmMemory,
+    getWasmExports,
     syncListToWasmForJit,
     syncListFromWasmAfterJit,
     syncAllViewsAfterJit,

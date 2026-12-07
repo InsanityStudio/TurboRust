@@ -1433,7 +1433,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         };
         const store = fastLists.getFastListStore();
         const memory = fastLists.getWasmMemory();
-        const rawWasm = fastLists.getWasmExports();
+        const rawWasm = typeof fastLists.getWasmExports === 'function' ? fastLists.getWasmExports() : null;
         if (!store || !memory) return getJsFn();
 
         const target = thread.target;
