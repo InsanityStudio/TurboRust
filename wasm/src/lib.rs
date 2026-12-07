@@ -28,8 +28,8 @@ pub use pen::{
 };
 pub use spatial::{compute_transforms_batch, SpatialGrid};
 pub use strings::{
-    jit_str_contains, jit_str_eq, jit_str_from_f64, jit_str_join, jit_str_len, jit_str_letter,
-    jit_str_to_bool, jit_str_to_f64, StringPool,
+    jit_str_contains, jit_str_eq, jit_str_from_f64, jit_str_gt, jit_str_join, jit_str_len,
+    jit_str_letter, jit_str_lt, jit_str_to_bool, jit_str_to_f64, StringPool,
 };
 use spatial::QuantizedColorMask;
 
@@ -1430,7 +1430,21 @@ mod tests {
         assert_eq!(jit_str_to_bool(joined), 1);
         let num_h = jit_str_from_f64(42.0);
         assert_eq!(jit_str_to_f64(num_h), 42.0);
+        let n10 = pool.intern("10");
+        let n2 = pool.intern("2");
+        assert_eq!(jit_str_gt(n10, n2), 1); // numeric compare: 10 > 2
+        assert_eq!(jit_str_lt(a, b), 1); // case-insensitive lex: "hello " < "rust"
         pool.unbind_for_jit();
+
+        // v6 JIT opcodes: OP_SENSING_CURRENT(1) -> OP_SET_VAR(0), OP_STR_CONST(0) OP_STR_CONST(0) OP_STR_LT -> OP_BOOL_TO_F64 -> OP_SET_VAR(0)
+        let ir_v6 = vec![
+            0, 1, 0, 0, 0, 0,
+            0x8D, 1, 0x40, 0,
+            0x90, 0, 0, 0x90, 0, 0, 0xA0, 0x1E, 0x40, 0,
+            0x90, 0, 0, 0x90, 0, 0, 0xA1, 0x1E, 0x40, 0,
+        ];
+        let wasm_v6 = jit::compile_ir_to_wasm(&ir_v6, &[]).expect("v6 JIT compile should succeed");
+        assert_eq!(&wasm_v6[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
 
         // PenBuffer direct WASM-to-WASM ops
         let mut pen = PenBuffer::new();

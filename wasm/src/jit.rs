@@ -114,8 +114,9 @@ const OP_PEN_CHANGE_PARAM: u8 = 0x89;
 const OP_SENSING_DISTANCE: u8 = 0x8A;
 const OP_SENSING_TOUCHING_OBJ: u8 = 0x8B;
 const OP_SENSING_TOUCHING_COLOR: u8 = 0x8C;
+const OP_SENSING_CURRENT: u8 = 0x8D;
 
-// Rust StringPool & Mixed String/List opcodes (v3)
+// Rust StringPool & Mixed String/List opcodes (v3/v6)
 const OP_STR_CONST: u8 = 0x90;
 const OP_STR_GET_VAR: u8 = 0x91;
 const OP_STR_SET_VAR: u8 = 0x92;
@@ -132,6 +133,8 @@ const OP_LIST_REPLACE_STR: u8 = 0x9C;
 const OP_STR_TO_BOOL: u8 = 0x9D;
 const OP_LOOKS_GET_COSTUME_NAME: u8 = 0x9E;
 const OP_SENSING_KEY_PRESSED_STR: u8 = 0x9F;
+const OP_STR_LT: u8 = 0xA0;
+const OP_STR_GT: u8 = 0xA1;
 
 // --- WASM Binary Constants ---
 const VAL_I32: u8 = 0x7F;
@@ -224,6 +227,10 @@ const FN_JCHGX: u32 = 78;
 const FN_JCHGY: u32 = 79;
 const FN_JPCOLOR: u32 = 80;
 const FN_JPSIZE: u32 = 81;
+// v6 String comparison & sensing_current time imports (82..84):
+const FN_SLT: u32 = 82;
+const FN_SGT: u32 = 83;
+const FN_SCURRENT: u32 = 84;
 
 fn write_uleb(out: &mut Vec<u8>, mut val: u32) {
     loop {
@@ -1098,6 +1105,18 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
             OP_SENSING_DISTANCE => emit_call(&mut body, FN_SDIST),
             OP_SENSING_TOUCHING_OBJ => emit_call(&mut body, FN_STOUCHOBJ),
             OP_SENSING_TOUCHING_COLOR => emit_call(&mut body, FN_STOUCHCOL),
+            // --- v6 String comparison & sensing_current time ---
+            OP_STR_LT => emit_call(&mut body, FN_SLT),
+            OP_STR_GT => emit_call(&mut body, FN_SGT),
+            OP_SENSING_CURRENT => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_SENSING_CURRENT".to_string());
+                }
+                let unit_id = ir[pc] as i32;
+                pc += 1;
+                emit_i32_const(&mut body, unit_id);
+                emit_call(&mut body, FN_SCURRENT);
+            }
             OP_RETURN_VOID => {
                 emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
                 if has_return {
@@ -1301,6 +1320,10 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
         ("jchgy", 17),
         ("jpcolor", 17),
         ("jpsize", 17),
+        // v6 String comparison & sensing_current time (82..84)
+        ("slt", 15),
+        ("sgt", 15),
+        ("scurrent", 16),
     ];
     let mut import_sec = Vec::new();
     write_uleb(&mut import_sec, 1 + imports.len() as u32);

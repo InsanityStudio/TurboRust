@@ -374,3 +374,55 @@ pub fn jit_str_to_bool(h: u32) -> i32 {
         (&*(ACTIVE_STR_POOL_PTR as *const StringPool)).to_bool(h)
     }
 }
+
+/// Scratch-accurate `<` / `>` comparison helper:
+/// If both strings parse as finite non-whitespace numbers, compare numerically;
+/// otherwise compare case-insensitively (matching Scratch 3.0 `Cast.compare`).
+fn scratch_compare_str(a: &str, b: &str) -> std::cmp::Ordering {
+    let at = a.trim();
+    let bt = b.trim();
+    if !at.is_empty() && !bt.is_empty() {
+        if let (Ok(na), Ok(nb)) = (at.parse::<f64>(), bt.parse::<f64>()) {
+            if !na.is_nan() && !nb.is_nan() {
+                return na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal);
+            }
+        }
+    }
+    let mut ia = a.chars().flat_map(|c| c.to_lowercase());
+    let mut ib = b.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(ca), Some(cb)) if ca == cb => continue,
+            (Some(ca), Some(cb)) => return ca.cmp(&cb),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_lt(a: u32, b: u32) -> i32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        let pool = &*(ACTIVE_STR_POOL_PTR as *const StringPool);
+        let sa = pool.strings.get(a as usize).map(String::as_str).unwrap_or("");
+        let sb = pool.strings.get(b as usize).map(String::as_str).unwrap_or("");
+        if scratch_compare_str(sa, sb) == std::cmp::Ordering::Less { 1 } else { 0 }
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_gt(a: u32, b: u32) -> i32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        let pool = &*(ACTIVE_STR_POOL_PTR as *const StringPool);
+        let sa = pool.strings.get(a as usize).map(String::as_str).unwrap_or("");
+        let sb = pool.strings.get(b as usize).map(String::as_str).unwrap_or("");
+        if scratch_compare_str(sa, sb) == std::cmp::Ordering::Greater { 1 } else { 0 }
+    }
+}

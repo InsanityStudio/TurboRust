@@ -131,8 +131,9 @@ const OP_PEN_CHANGE_PARAM = 0x89;
 const OP_SENSING_DISTANCE = 0x8A;
 const OP_SENSING_TOUCHING_OBJ = 0x8B;
 const OP_SENSING_TOUCHING_COLOR = 0x8C;
+const OP_SENSING_CURRENT = 0x8D;
 
-// v3 Rust StringPool opcodes
+// v3/v6 Rust StringPool opcodes
 const OP_STR_CONST = 0x90;
 const OP_STR_GET_VAR = 0x91;
 const OP_STR_SET_VAR = 0x92;
@@ -149,6 +150,8 @@ const OP_LIST_REPLACE_STR = 0x9C;
 const OP_STR_TO_BOOL = 0x9D;
 const OP_LOOKS_GET_COSTUME_NAME = 0x9E;
 const OP_SENSING_KEY_PRESSED_STR = 0x9F;
+const OP_STR_LT = 0xA0;
+const OP_STR_GT = 0xA1;
 
 const LOOKS_EFFECTS = ['color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost'];
 const PEN_PARAMS = ['color', 'saturation', 'brightness', 'transparency'];
@@ -612,6 +615,7 @@ class IrEncoder {
             op === InputOpcode.OP_POW_10 ||
             op === InputOpcode.OP_RANDOM ||
             op === InputOpcode.OP_LENGTH ||
+            op === InputOpcode.LIST_GET ||
             op === InputOpcode.LIST_LENGTH ||
             op === InputOpcode.LIST_INDEX_OF ||
             op === InputOpcode.MOTION_X_GET ||
@@ -622,7 +626,15 @@ class IrEncoder {
             op === InputOpcode.SENSING_MOUSE_X ||
             op === InputOpcode.SENSING_MOUSE_Y ||
             op === InputOpcode.SENSING_TIMER_GET ||
-            op === InputOpcode.SENSING_TIME_DAYS_SINCE_2000
+            op === InputOpcode.SENSING_DISTANCE ||
+            op === InputOpcode.SENSING_TIME_DAYS_SINCE_2000 ||
+            op === InputOpcode.SENSING_TIME_YEAR ||
+            op === InputOpcode.SENSING_TIME_MONTH ||
+            op === InputOpcode.SENSING_TIME_DATE ||
+            op === InputOpcode.SENSING_TIME_WEEKDAY ||
+            op === InputOpcode.SENSING_TIME_HOUR ||
+            op === InputOpcode.SENSING_TIME_MINUTE ||
+            op === InputOpcode.SENSING_TIME_SECOND
         ) {
             return true;
         }
@@ -632,11 +644,14 @@ class IrEncoder {
     emitString (input) {
         if (this.failed || !input) return this.fail();
         this.usesStrings = true;
-        if (this.loopDepth > 0) {
-            this.strOpsInLoops++;
-        }
         const op = input.opcode;
         const node = input.inputs;
+        // StringPool ops (join/letter/len/eq/contains) are direct WASM-to-WASM in v1.5+,
+        // and constant strings (sprite/costume names) have zero loop overhead.
+        // Only penalize JS-marshaled string list reads inside loops.
+        if (this.loopDepth > 0 && op === InputOpcode.LIST_GET) {
+            this.strOpsInLoops++;
+        }
 
         switch (op) {
         case InputOpcode.CONSTANT:
@@ -845,6 +860,27 @@ class IrEncoder {
         case InputOpcode.SENSING_TIME_DAYS_SINCE_2000:
             this.bytes.push(OP_SENSING_DAYS_2000);
             return true;
+        case InputOpcode.SENSING_TIME_YEAR:
+            this.bytes.push(OP_SENSING_CURRENT, 0);
+            return true;
+        case InputOpcode.SENSING_TIME_MONTH:
+            this.bytes.push(OP_SENSING_CURRENT, 1);
+            return true;
+        case InputOpcode.SENSING_TIME_DATE:
+            this.bytes.push(OP_SENSING_CURRENT, 2);
+            return true;
+        case InputOpcode.SENSING_TIME_WEEKDAY:
+            this.bytes.push(OP_SENSING_CURRENT, 3);
+            return true;
+        case InputOpcode.SENSING_TIME_HOUR:
+            this.bytes.push(OP_SENSING_CURRENT, 4);
+            return true;
+        case InputOpcode.SENSING_TIME_MINUTE:
+            this.bytes.push(OP_SENSING_CURRENT, 5);
+            return true;
+        case InputOpcode.SENSING_TIME_SECOND:
+            this.bytes.push(OP_SENSING_CURRENT, 6);
+            return true;
         case InputOpcode.SENSING_DISTANCE:
             return this.emitString(node.target) && (this.bytes.push(OP_SENSING_DISTANCE), true);
         default:
@@ -883,12 +919,16 @@ class IrEncoder {
             return this.emitString(node.target) && (this.bytes.push(OP_STR_TO_BOOL), true);
 
         case InputOpcode.OP_LESS:
-            if (!this.isGuaranteedNumeric(node.left) || !this.isGuaranteedNumeric(node.right)) return this.fail('bool:lt_non_num');
-            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_LT), true);
+            if (this.isGuaranteedNumeric(node.left) && this.isGuaranteedNumeric(node.right)) {
+                return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_LT), true);
+            }
+            return this.emitString(node.left) && this.emitString(node.right) && (this.bytes.push(OP_STR_LT), true);
 
         case InputOpcode.OP_GREATER:
-            if (!this.isGuaranteedNumeric(node.left) || !this.isGuaranteedNumeric(node.right)) return this.fail('bool:gt_non_num');
-            return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_GT), true);
+            if (this.isGuaranteedNumeric(node.left) && this.isGuaranteedNumeric(node.right)) {
+                return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_GT), true);
+            }
+            return this.emitString(node.left) && this.emitString(node.right) && (this.bytes.push(OP_STR_GT), true);
 
         case InputOpcode.OP_EQUALS:
             if (this.isGuaranteedNumeric(node.left) && this.isGuaranteedNumeric(node.right)) {
@@ -1986,7 +2026,27 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             jchgx: hasDirectWasmPen ? rawWasm.jit_pen_chg_x : noopZero,
             jchgy: hasDirectWasmPen ? rawWasm.jit_pen_chg_y : noopZero,
             jpcolor: hasDirectWasmPen ? rawWasm.jit_pen_set_color_num : noopZero,
-            jpsize: hasDirectWasmPen ? rawWasm.jit_pen_set_size : noopZero
+            jpsize: hasDirectWasmPen ? rawWasm.jit_pen_set_size : noopZero,
+            // --- v6 String comparison & sensing_current time imports ---
+            slt: (hasDirectWasmStrings && typeof rawWasm.jit_str_lt === 'function')
+                ? rawWasm.jit_str_lt
+                : (a, b) => (strPool ? (strPool.get(a).toLowerCase() < strPool.get(b).toLowerCase() ? 1 : 0) : 0),
+            sgt: (hasDirectWasmStrings && typeof rawWasm.jit_str_gt === 'function')
+                ? rawWasm.jit_str_gt
+                : (a, b) => (strPool ? (strPool.get(a).toLowerCase() > strPool.get(b).toLowerCase() ? 1 : 0) : 0),
+            scurrent: (unitId) => {
+                const d = new Date();
+                switch (unitId) {
+                case 0: return d.getFullYear();
+                case 1: return d.getMonth() + 1;
+                case 2: return d.getDate();
+                case 3: return d.getDay() + 1;
+                case 4: return d.getHours();
+                case 5: return d.getMinutes();
+                case 6: return d.getSeconds();
+                default: return 0;
+                }
+            }
         };
 
         let runWasm;
