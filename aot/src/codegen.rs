@@ -54,6 +54,11 @@ impl<'a> Codegen<'a> {
         if let (true, Some(fname)) = (use_blob, self.blob_filename) {
             self.line(&format!("static LISTS_BLOB: &[u8] = include_bytes!({fname:?});\n"));
         }
+        for (t_idx, t) in self.proj.targets.iter().enumerate() {
+            let names: Vec<String> = t.costume_names.iter().map(|s| format!("{s:?}")).collect();
+            self.line(&format!("static COSTUME_NAMES_T{t_idx}: &[&str] = &[{}];", names.join(", ")));
+        }
+        self.out.push('\n');
 
         // 1. ProjectState struct
         self.line("pub struct ProjectState {");
@@ -1145,9 +1150,53 @@ fn run_main() {
                 self.line(&format!("self.targets[{t_idx}].costume_idx = (self.targets[{t_idx}].costume_idx + 1) % {n};"));
             }
             "looks_switchcostumeto" => {
-                let n = target.costume_names.len().max(1);
-                let c = self.emit_num(t_idx, target, block.inputs.get("COSTUME").unwrap_or(&Sb3Input::Empty), arg_map);
-                self.line(&format!("self.targets[{t_idx}].costume_idx = (scratch_mod(({c}).round() - 1.0, {n}.0) as usize) % {n};"));
+                let inp = block.inputs.get("COSTUME").unwrap_or(&Sb3Input::Empty);
+                let v = if let Sb3Input::BlockRef(bid) = inp {
+                    if let Some(cb) = target.blocks.get(bid) {
+                        if cb.opcode == "looks_costume" {
+                            if let Some(f) = cb.fields.get("COSTUME") {
+                                format!("Value::from_str({:?})", f.value)
+                            } else {
+                                self.emit_val(t_idx, target, inp, arg_map)
+                            }
+                        } else {
+                            self.emit_val(t_idx, target, inp, arg_map)
+                        }
+                    } else {
+                        self.emit_val(t_idx, target, inp, arg_map)
+                    }
+                } else {
+                    self.emit_val(t_idx, target, inp, arg_map)
+                };
+                self.line(&format!(
+                    "{{ let _v = {v}; self.targets[{t_idx}].switch_costume(&_v, COSTUME_NAMES_T{t_idx}); }}"
+                ));
+            }
+            "looks_seteffectto" => {
+                let eff = block.fields.get("EFFECT").map(|f| f.value.to_ascii_lowercase()).unwrap_or_default();
+                let val = self.emit_num(t_idx, target, block.inputs.get("VALUE").unwrap_or(&Sb3Input::Empty), arg_map);
+                if eff == "brightness" {
+                    self.line(&format!("self.targets[{t_idx}].brightness = {val};"));
+                } else if eff == "ghost" {
+                    self.line(&format!("self.targets[{t_idx}].ghost = {val};"));
+                }
+            }
+            "looks_changeeffectby" => {
+                let eff = block.fields.get("EFFECT").map(|f| f.value.to_ascii_lowercase()).unwrap_or_default();
+                let val = self.emit_num(t_idx, target, block.inputs.get("CHANGE").unwrap_or(&Sb3Input::Empty), arg_map);
+                if eff == "brightness" {
+                    self.line(&format!("self.targets[{t_idx}].brightness += {val};"));
+                } else if eff == "ghost" {
+                    self.line(&format!("self.targets[{t_idx}].ghost += {val};"));
+                }
+            }
+            "looks_cleargraphiceffects" => {
+                self.line(&format!("self.targets[{t_idx}].brightness = 0.0; self.targets[{t_idx}].ghost = 0.0;"));
+            }
+            "pen_stamp" => {
+                self.line(&format!(
+                    "{{ let _c = COSTUME_NAMES_T{t_idx}.get(self.targets[{t_idx}].costume_idx).copied().unwrap_or(\"\"); if _c.len() == 1 {{ let _t = &self.targets[{t_idx}]; self.pen.stamp_char(_t.x, _t.y, _c.as_bytes()[0], _t.size, _t.brightness, _t.ghost); }} }}"
+                ));
             }
             "sensing_resettimer" => self.line("self.start_time = std::time::Instant::now();"),
             _ => {

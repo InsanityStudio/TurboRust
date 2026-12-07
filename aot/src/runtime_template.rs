@@ -590,6 +590,99 @@ impl PenBuffer {
         f.write_all(&fb)?;
         Ok(())
     }
+
+    /// Stamp a single ASCII glyph onto the pen buffer using a crisp built-in 5x7 bitmap font.
+    pub fn stamp_char(&mut self, cx: f64, cy: f64, ch: u8, size_pct: f64, brightness: f64, ghost: f64) {
+        let rows = glyph_5x7(ch);
+        if rows == [0u8; 7] {
+            return;
+        }
+        let scale = (size_pct / 100.0).clamp(0.15, 6.0);
+        let step = 1.6 * scale;
+        let lum = if brightness < -50.0 {
+            30u8
+        } else {
+            ((255.0 + brightness * 2.55).clamp(0.0, 255.0)) as u8
+        };
+        let alpha = ((1.0 - ghost.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8;
+        if alpha == 0 { return; }
+        let rgba = [lum, lum, lum, alpha];
+        let diam = (step * 1.15).max(1.0);
+        let x_origin = cx - 2.0 * step;
+        let y_origin = cy + 3.0 * step;
+        for (ry, &bits) in rows.iter().enumerate() {
+            if bits == 0 { continue; }
+            let py = y_origin - (ry as f64) * step;
+            let mut rx = 0usize;
+            while rx < 5 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    let start = rx;
+                    while rx + 1 < 5 && (bits & (1 << (4 - (rx + 1)))) != 0 {
+                        rx += 1;
+                    }
+                    let x0 = x_origin + (start as f64) * step;
+                    let x1 = x_origin + (rx as f64) * step;
+                    self.push_line(x0, py, x1, py, rgba, diam);
+                }
+                rx += 1;
+            }
+        }
+    }
+}
+
+#[inline]
+fn glyph_5x7(ch: u8) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        b'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        b'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        b'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        b'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        b'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        b'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        b'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        b'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        b'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        b'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        b'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        b'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        b'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        b'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        b'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        b'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        b'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        b'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        b'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        b'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        b'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        b'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        b'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        b'0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        b'1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        b'2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        b'3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        b'4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        b'5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        b'6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        b'7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        b'.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        b',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        b':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        b'-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        b'+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        b'!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        b'?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        b'/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        b'(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        b')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        b'%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        b'_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        _ => [0u8; 7],
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -604,6 +697,8 @@ pub struct TargetState {
     pub pen_rgba: [u8; 4],
     pub pen_hsva: [f64; 4], // color(0..100), sat(0..100), bri(0..100), trans(0..100)
     pub pen_size: f64,
+    pub brightness: f64,
+    pub ghost: f64,
 }
 
 impl TargetState {
@@ -619,7 +714,22 @@ impl TargetState {
             pen_rgba: [0, 0, 255, 255],
             pen_hsva: [66.66, 100.0, 100.0, 0.0],
             pen_size: 1.0,
+            brightness: 0.0,
+            ghost: 0.0,
         }
+    }
+
+    #[inline]
+    pub fn switch_costume(&mut self, val: &Value, names: &[&str]) {
+        let n = names.len().max(1);
+        if let Some(s) = val.as_str_opt() {
+            if let Some(pos) = names.iter().position(|&nm| nm == s) {
+                self.costume_idx = pos;
+                return;
+            }
+        }
+        let num = val.to_num();
+        self.costume_idx = (scratch_mod(num.round() - 1.0, n as f64) as usize) % n;
     }
 
     #[inline]
@@ -998,6 +1108,7 @@ pub mod win32_window {
         hwnd: isize,
         hdc: isize,
         bmi: BITMAPINFO,
+        phys_mouse_down: bool,
     }
 
     impl Win32Window {
@@ -1055,7 +1166,7 @@ pub mod win32_window {
                     },
                     bmi_colors: [0],
                 };
-                Some(Self { hwnd, hdc, bmi })
+                Some(Self { hwnd, hdc, bmi, phys_mouse_down: false })
             }
         }
 
@@ -1085,6 +1196,7 @@ pub mod win32_window {
             keys_down: &mut [bool; 256],
             pressed_vks: &mut Vec<u8>,
         ) -> bool {
+            let mut latched_click = false;
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
@@ -1095,12 +1207,13 @@ pub mod win32_window {
                         WM_MOUSEMOVE => self.map_mouse(msg.l_param, mouse_x, mouse_y),
                         WM_LBUTTONDOWN => {
                             self.map_mouse(msg.l_param, mouse_x, mouse_y);
-                            *mouse_down = true;
+                            self.phys_mouse_down = true;
+                            latched_click = true;
                             SetCapture(self.hwnd);
                         }
                         WM_LBUTTONUP => {
                             self.map_mouse(msg.l_param, mouse_x, mouse_y);
-                            *mouse_down = false;
+                            self.phys_mouse_down = false;
                             ReleaseCapture();
                         }
                         WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -1126,6 +1239,7 @@ pub mod win32_window {
                     DispatchMessageW(&msg);
                 }
             }
+            *mouse_down = self.phys_mouse_down || latched_click;
             true
         }
 
