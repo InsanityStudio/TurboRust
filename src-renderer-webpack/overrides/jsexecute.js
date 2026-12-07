@@ -479,46 +479,61 @@ runtimeFunctions.fastPenSetXY = `const fastPenSetXY = (t, nx, ny) => {
     if (nx !== nx) nx = 0;
     if (ny !== ny) ny = 0;
     const rt = t.runtime;
-    const pen = rt.ext_pen;
-    const skinId = pen ? pen._penSkinId : -1;
-    const ps = skinId >= 0 ? (t._trPenState || (t._trPenState = pen._getPenState(t))) : null;
-    if (ps && ps.penDown) {
-      const fencing = rt.runtimeOptions && rt.runtimeOptions.fencing;
-      const sw = (rt.stageWidth || 480) * 0.5;
-      const sh = (rt.stageHeight || 360) * 0.5;
-      if (!fencing || (nx >= -sw && nx <= sw && ny >= -sh && ny <= sh)) {
-        let skin = pen._trPenSkin;
-        if (!skin || pen._trPenSkinId !== skinId) {
-          skin = rt.renderer && rt.renderer._allSkins && rt.renderer._allSkins[skinId];
-          pen._trPenSkin = skin;
-          pen._trPenSkinId = skinId;
+    const fencing = rt.runtimeOptions && rt.runtimeOptions.fencing;
+    const sw = (rt.stageWidth || 480) * 0.5;
+    const sh = (rt.stageHeight || 360) * 0.5;
+    let inBounds = !fencing || (nx >= -sw && nx <= sw && ny >= -sh && ny <= sh);
+    if (!inBounds) {
+      const dr = rt.renderer && rt.renderer._allDrawables && rt.renderer._allDrawables[t.drawableID];
+      const sz = dr && dr._skin && dr._skin.size;
+      if (sz && sz[0] === 0 && sz[1] === 0) {
+        if (nx < -sw) nx = -sw;
+        else if (nx > sw) nx = sw;
+        if (ny < -sh) ny = -sh;
+        else if (ny > sh) ny = sh;
+        inBounds = true;
+      }
+    }
+    if (inBounds) {
+      const pen = rt.ext_pen;
+      const skinId = pen ? pen._penSkinId : -1;
+      const ps = skinId >= 0 ? (t._trPenState || (t._trPenState = pen._getPenState(t))) : null;
+      if (!ps || !ps.penDown) {
+        t.x = nx;
+        t.y = ny;
+        return;
+      }
+      let skin = pen._trPenSkin;
+      if (!skin || pen._trPenSkinId !== skinId) {
+        skin = rt.renderer && rt.renderer._allSkins && rt.renderer._allSkins[skinId];
+        pen._trPenSkin = skin;
+        pen._trPenSkinId = skinId;
+      }
+      let wp = skin && skin._wasmPen;
+      if (wp) {
+        if (skin._renderer._regionId !== skin._lineOnBufferDrawRegionId) {
+          skin._renderer.enterDrawRegion(skin._lineOnBufferDrawRegionId);
         }
-        let wp = skin && skin._wasmPen;
-        if (wp) {
-          if (skin._renderer._regionId !== skin._lineOnBufferDrawRegionId) {
-            skin._renderer.enterDrawRegion(skin._lineOnBufferDrawRegionId);
-          }
-        } else if (skin && skin._ensureWasmPenRegion) {
-          wp = skin._ensureWasmPenRegion();
+      } else if (skin && skin._ensureWasmPenRegion) {
+        wp = skin._ensureWasmPenRegion();
+      }
+      if (wp) {
+        const ox = t.x;
+        const oy = t.y;
+        t.x = nx;
+        t.y = ny;
+        const a = ps.penAttributes;
+        const c = a.color4f;
+        const d = a.diameter || 1;
+        const q = skin.renderQuality;
+        if (!wp.pushLine(ox, oy, nx, ny, c[0], c[1], c[2], c[3], d, q)) {
+          skin._flushLines();
+          wp.pushLine(ox, oy, nx, ny, c[0], c[1], c[2], c[3], d, q);
         }
-        if (wp) {
-          const ox = t.x;
-          const oy = t.y;
-          t.x = nx;
-          t.y = ny;
-          const a = ps.penAttributes;
-          const c = a.color4f;
-          const d = a.diameter || 1;
-          const q = skin.renderQuality;
-          if (!wp.pushLine(ox, oy, nx, ny, c[0], c[1], c[2], c[3], d, q)) {
-            skin._flushLines();
-            wp.pushLine(ox, oy, nx, ny, c[0], c[1], c[2], c[3], d, q);
-          }
-          skin.attribute_index = wp.floatLen();
-          skin._silhouetteDirty = true;
-          rt.requestRedraw();
-          return;
-        }
+        skin.attribute_index = wp.floatLen();
+        skin._silhouetteDirty = true;
+        rt.requestRedraw();
+        return;
       }
     }
   }

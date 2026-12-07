@@ -500,7 +500,7 @@ export const formatDiagnosticsReport = (vm) => {
             ? [
                 '',
                 `--- WASM JIT Rejections (${jitRejectedProcs.size} skipped) ---`,
-                ...Array.from(jitRejectedProcs.entries()).slice(0, 20).map(([p, r]) => `  ${p}: ${r}`)
+                ...Array.from(jitRejectedProcs.entries()).slice(0, 40).map(([p, r]) => `  ${p}: ${r}`)
             ]
             : []),
         '',

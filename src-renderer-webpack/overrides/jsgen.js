@@ -765,13 +765,13 @@ class JSGenerator {
             const v = this.localVariables.next();
             const isAlwaysNum = node.item.isAlwaysType(InputType.NUMBER);
             this.source += `const ${v} = ${this.descendInput(node.item)};\n`;
-            this.source += `if (${list}._trLen >= 0 && ${list}._trLen < ${list}._trF64.length && ${isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`}) { ${list}._trF64[${list}._trLen++] = ${v}; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else { listAdd(${list}, ${v}); }\n`;
+            this.source += `if (${list}._trLen >= 0 && ${list}._trLen < ${list}._trF64.length && ${isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`}) { ${list}._trF64[${list}._trLen++] = ${v}; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else if (${list}._trLen < 0 && !${list}._trNumericEligible) { if (${list}._trJsStrMap || ${list}._trJsSearchStreak) { ${list}._trJsSearchStreak = 0; ${list}._trJsStrMap = null; ${list}._trJsNumMap = null; ${list}._trJsNonNumStrMap = null; } ${list}._trJsValue.push(${v}); ${list}._monitorUpToDate = false; } else { listAdd(${list}, ${v}); }\n`;
             break;
         }
         case StackOpcode.LIST_DELETE: {
             const list = this.referenceVariable(node.list);
             if (node.index.isConstant('last')) {
-                this.source += `if (${list}._trLen > 0) { ${list}._trLen--; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else { listPop(${list}); }\n`;
+                this.source += `if (${list}._trLen > 0) { ${list}._trLen--; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else if (${list}._trLen < 0) { if (${list}._trJsStrMap || ${list}._trJsSearchStreak) { ${list}._trJsSearchStreak = 0; ${list}._trJsStrMap = null; ${list}._trJsNumMap = null; ${list}._trJsNonNumStrMap = null; } ${list}._trJsValue.pop(); ${list}._monitorUpToDate = false; } else { listPop(${list}); }\n`;
                 break;
             }
             if (node.index.isConstant(1)) {
@@ -806,9 +806,10 @@ class JSGenerator {
                 const i = this.localVariables.next();
                 const v = this.localVariables.next();
                 const isAlwaysNum = node.item.isAlwaysType(InputType.NUMBER);
+                const numCheck = isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`;
                 this.source += `const ${i} = ${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1;\n`;
                 this.source += `const ${v} = ${this.descendInput(node.item)};\n`;
-                this.source += `if (${i} >= 0 && ${i} < ${list}._trLen && ${i} < ${list}._trF64.length && ${isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`}) { ${list}._trF64[${i}] = ${v}; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else { listReplace(${list}, ${i} + 1, ${v}); }\n`;
+                this.source += `if (${i} >= 0 && ${i} < ${list}._trLen && ${i} < ${list}._trF64.length && ${numCheck}) { ${list}._trF64[${i}] = ${v}; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else if (${list}._trLen < 0 && ${i} >= 0 && ${i} < ${list}._trJsValue.length && (!${list}._trNumericEligible || (${numCheck}))) { if (${list}._trJsStrMap || ${list}._trJsSearchStreak) { ${list}._trJsSearchStreak = 0; ${list}._trJsStrMap = null; ${list}._trJsNumMap = null; ${list}._trJsNonNumStrMap = null; } ${list}._trJsValue[${i}] = ${v}; ${list}._monitorUpToDate = false; } else { listReplace(${list}, ${i} + 1, ${v}); }\n`;
             } else {
                 this.source += `listReplace(${list}, ${this.descendInput(node.index)}, ${this.descendInput(node.item)});\n`;
             }
@@ -1314,18 +1315,11 @@ class JSGenerator {
      * @param {IntermediateStackBlock} block The loop block.
      * @returns {number} Outlined loop ID, or -1 if ineligible.
      */
-    tryOutlineLoop (block) {
-        if (
-            !this.isWarp ||
-            this._skipLoopOutlining ||
-            this.debug ||
-            JSGenerator.testingApparatus ||
-            this.frames.some(f => f.isLoop)
-        ) {
-            return -1;
-        }
-        const label = `${this.target && this.target.getName ? this.target.getName() : 'sprite'}:${this.script.procedureCode || this.script.topBlockId || 'script'}`;
-        return tryCompileLoopBlockToWasm(block, this.ir && this.ir.procedures, label);
+    tryOutlineLoop () {
+        // Disabled in v1.12.0: profiling showed small outlined inner loops called
+        // thousands of times/frame incur JS<->WASM marshaling + Instance overhead
+        // exceeding loop savings. Whole-procedure & multi-fn WASM JIT remains active.
+        return -1;
     }
 
     /**

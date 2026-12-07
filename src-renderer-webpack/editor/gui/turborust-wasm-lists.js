@@ -399,7 +399,7 @@ export const listLength = (list) => (list._trLen >= 0 ? list._trLen : list._trJs
 export const listAdd = (list, item) => {
     if (isFastNumber(item)) {
         if (list._trLen >= 0) {
-            checkWasmBufferGrowth();
+            if (list._trF64.length === 0) checkWasmBufferGrowth();
             if (list._trLen < list._trF64.length) {
                 list._trF64[list._trLen++] = item;
                 list._trMutated = 1;
@@ -577,7 +577,7 @@ export const listInsert = (list, idx, item) => {
 
 export const listReplace = (list, idx, item) => {
     if (list._trLen >= 0) {
-        checkWasmBufferGrowth();
+        if (list._trF64.length === 0) checkWasmBufferGrowth();
         const zeroIdx = toZeroBasedIndex(idx, list._trLen);
         if (zeroIdx === -1) return;
         if (isFastNumber(item)) {
@@ -607,7 +607,7 @@ export const listReplace = (list, idx, item) => {
 export const listGet = (list, idx) => {
     if (list && list._trIsList) {
         if (list._trLen >= 0) {
-            checkWasmBufferGrowth();
+            if (list._trF64.length === 0) checkWasmBufferGrowth();
             const zeroIdx = toZeroBasedIndex(idx, list._trLen);
             return zeroIdx === -1 ? '' : list._trF64[zeroIdx];
         }

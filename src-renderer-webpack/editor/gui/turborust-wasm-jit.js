@@ -1743,6 +1743,9 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             const procMap = globalThis.__trIrGraphByTarget.get(targetName);
             const meta = procMap && procMap.get(script.procedureCode);
             if (meta && meta.loopCount === 0) {
+                if (script.stack.blocks.length >= 6 || numParams >= 4) {
+                    recordJitRejected(procLabel, `no_loops(blocks=${script.stack.blocks.length},args=${numParams})`);
+                }
                 return null;
             }
         }
@@ -1750,6 +1753,9 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         const hasReturn = Boolean(script.return);
         const strVarKeys = scanStringVars(script.stack);
         if (strVarKeys.size > 0) {
+            if (script.stack.blocks.length >= 4 || numParams >= 2) {
+                recordJitRejected(procLabel, `str_vars(${strVarKeys.size})`);
+            }
             return null;
         }
 
@@ -1767,8 +1773,13 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
 
         const encoded = encoder.finalize();
         if (!encoded) {
-            if (encoder.failReason && encoder.failReason !== 'no_loops' && !encoder.failReason.startsWith('v8_faster:')) {
-                recordJitRejected(procLabel, encoder.failReason);
+            if (encoder.failReason) {
+                if (encoder.failReason === 'v8_faster:callp') {
+                    const kids = encoder.childProcs.map(c => c.variant).slice(0, 3).join(',');
+                    recordJitRejected(procLabel, `v8_faster:callp(${kids})`);
+                } else if (encoder.failReason !== 'no_loops' || script.stack.blocks.length >= 6 || numParams >= 4) {
+                    recordJitRejected(procLabel, encoder.failReason);
+                }
             }
             return null;
         }
