@@ -83,13 +83,14 @@ export const recordJitRejected = (procName, reason) => {
     }
 };
 
-export const recordProcTiming = (procName, isWasm, ms) => {
+export const recordProcTiming = (procName, isWasm, ms, reason = '') => {
     if (!procName || !(ms > 0)) return;
-    const key = `${isWasm ? 'WASM' : 'JS'}:${procName}`;
+    const mode = isWasm ? 'WASM' : (reason ? `JS:${reason}` : 'JS');
+    const key = `${mode}:${procName}`;
     let entry = procTimings.get(key);
     if (!entry) {
         if (procTimings.size >= 120) return;
-        entry = {name: procName, mode: isWasm ? 'WASM' : 'JS', totalMs: 0, maxMs: 0, calls: 0};
+        entry = {name: procName, mode, totalMs: 0, maxMs: 0, calls: 0};
         procTimings.set(key, entry);
     }
     entry.totalMs += ms;

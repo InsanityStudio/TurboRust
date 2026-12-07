@@ -72,9 +72,21 @@ export const getWasmMemory = () => wasmMemory;
 export const getWasmExports = () => wasmRawExports;
 
 let valListFlushHandler = null;
+let valListPool = null;
 export const registerValListFlushHandler = (fn) => {
     valListFlushHandler = fn;
 };
+export const registerValListPool = (pool) => {
+    valListPool = pool;
+};
+
+const hasActiveValList = (list) => Boolean(
+    valListPool &&
+    list &&
+    list._trValListDirty &&
+    list._trValListHandle >= 0 &&
+    list._trValListEpoch === valListPool.val_list_epoch()
+);
 
 const flushValListIfDirty = (list) => {
     if (list && list._trValListDirty && valListFlushHandler) {
@@ -416,11 +428,24 @@ const toZeroBasedIndex = (index, length) => {
 };
 
 export const listLength = (list) => {
+    if (hasActiveValList(list)) {
+        return valListPool.len_val_list(list._trValListHandle);
+    }
     flushValListIfDirty(list);
     return list._trLen >= 0 ? list._trLen : list._trJsValue.length;
 };
 
 export const listAdd = (list, item) => {
+    if (hasActiveValList(list)) {
+        const h = list._trValListHandle;
+        if (isFastNumber(item)) {
+            valListPool.push_val_list_num(h, item);
+        } else {
+            valListPool.push_val_list_str(h, String(item));
+        }
+        list._monitorUpToDate = false;
+        return;
+    }
     flushValListIfDirty(list);
     if (isFastNumber(item)) {
         if (list._trLen >= 0) {
@@ -463,6 +488,11 @@ export const listAdd = (list, item) => {
 };
 
 export const listDeleteAll = (list) => {
+    if (hasActiveValList(list)) {
+        valListPool.clear_val_list(list._trValListHandle);
+        list._monitorUpToDate = false;
+        return;
+    }
     list._trValListDirty = false;
     if (list._trLen >= 0) {
         list._trLen = 0;
@@ -490,6 +520,11 @@ export const listDeleteAll = (list) => {
 };
 
 export const listPop = (list) => {
+    if (hasActiveValList(list)) {
+        valListPool.pop_val_list(list._trValListHandle);
+        list._monitorUpToDate = false;
+        return;
+    }
     flushValListIfDirty(list);
     if (list._trLen > 0) {
         list._trLen--;
@@ -511,6 +546,15 @@ export const listDelete = (list, idx, acceptAll = true) => {
         if (acceptAll) {
             listDeleteAll(list);
         }
+        return;
+    }
+    if (hasActiveValList(list)) {
+        const h = list._trValListHandle;
+        const len = valListPool.len_val_list(h);
+        const zeroIdx = toZeroBasedIndex(idx, len);
+        if (zeroIdx === -1) return;
+        valListPool.delete_val_list(h, zeroIdx);
+        list._monitorUpToDate = false;
         return;
     }
     flushValListIfDirty(list);
@@ -550,6 +594,19 @@ export const listDelete = (list, idx, acceptAll = true) => {
 };
 
 export const listInsert = (list, idx, item) => {
+    if (hasActiveValList(list)) {
+        const h = list._trValListHandle;
+        const len = valListPool.len_val_list(h);
+        const zeroIdx = toZeroBasedIndex(idx, len + 1);
+        if (zeroIdx === -1) return;
+        if (isFastNumber(item)) {
+            valListPool.insert_val_list_num(h, zeroIdx, item);
+        } else {
+            valListPool.insert_val_list_str(h, zeroIdx, String(item));
+        }
+        list._monitorUpToDate = false;
+        return;
+    }
     flushValListIfDirty(list);
     if (isFastNumber(item)) {
         if (list._trLen < 0 && store && wasmMemory && list._trNumericEligible && list._trJsValue.length === 0) {
@@ -612,6 +669,19 @@ export const listInsert = (list, idx, item) => {
 };
 
 export const listReplace = (list, idx, item) => {
+    if (hasActiveValList(list)) {
+        const h = list._trValListHandle;
+        const len = valListPool.len_val_list(h);
+        const zeroIdx = toZeroBasedIndex(idx, len);
+        if (zeroIdx === -1) return;
+        if (isFastNumber(item)) {
+            valListPool.set_val_list_num(h, zeroIdx, item);
+        } else {
+            valListPool.set_val_list_str(h, zeroIdx, String(item));
+        }
+        list._monitorUpToDate = false;
+        return;
+    }
     flushValListIfDirty(list);
     if (list._trLen >= 0) {
         checkWasmBufferGrowth();
@@ -644,6 +714,15 @@ export const listReplace = (list, idx, item) => {
 
 export const listGet = (list, idx) => {
     if (list && list._trIsList) {
+        if (hasActiveValList(list)) {
+            const h = list._trValListHandle;
+            const len = valListPool.len_val_list(h);
+            const zeroIdx = toZeroBasedIndex(idx, len);
+            if (zeroIdx === -1) return '';
+            return valListPool.val_list_item_is_str(h, zeroIdx)
+                ? valListPool.val_list_item_str(h, zeroIdx)
+                : valListPool.val_list_item_num(h, zeroIdx);
+        }
         flushValListIfDirty(list);
         if (list._trLen >= 0) {
             checkWasmBufferGrowth();
@@ -747,6 +826,13 @@ const lookupJsSearchIndex = (list, item) => {
  */
 export const listFind0 = (list, item) => {
     if (list && list._trIsList) {
+        if (hasActiveValList(list)) {
+            const h = list._trValListHandle;
+            if (isFastNumber(item)) {
+                return valListPool.find_val_list_num(h, item);
+            }
+            return valListPool.find_val_list_str(h, String(item));
+        }
         flushValListIfDirty(list);
         if (list._trLen < 0 && store && wasmMemory && list._trNumericEligible && list._trJsValue.length >= 32) {
             tryPromoteJsToWasm(list);
@@ -828,6 +914,7 @@ const api = {
     getWasmMemory,
     getWasmExports,
     registerValListFlushHandler,
+    registerValListPool,
     syncListToWasmForJit,
     syncListFromWasmAfterJit,
     syncAllViewsAfterJit,

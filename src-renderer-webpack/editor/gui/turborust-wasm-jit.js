@@ -244,6 +244,9 @@ const getStringPool = () => {
         try {
             sharedStringPool = new StringPool();
             fastLists.syncAllViewsAfterJit();
+            if (typeof fastLists.registerValListPool === 'function') {
+                fastLists.registerValListPool(sharedStringPool);
+            }
             if (typeof fastLists.registerValListFlushHandler === 'function') {
                 fastLists.registerValListFlushHandler((list) => {
                     if (!sharedStringPool || !list || list._trValListHandle < 0) return;
@@ -2309,14 +2312,17 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         };
 
         let jitDisabledForThread = false;
+        const entryVarSnapshot = nVars > 0 ? new Float64Array(nVars) : null;
+        const coercedArgs = numParams > 0 ? new Float64Array(numParams) : null;
+        const callArgsBuf = numParams > 3 ? new Array(2 + numParams) : null;
 
-        const callJsTimed = (self, args) => {
+        const callJsTimed = (self, args, reason = '') => {
             const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
             const res = getJsFn().apply(self, args);
             if (t0 > 0) {
                 const dt = performance.now() - t0;
                 if (dt >= 0.5) {
-                    recordProcTiming(procLabel, false, dt);
+                    recordProcTiming(procLabel, false, dt, reason);
                 }
             }
             return res;
@@ -2324,16 +2330,42 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
 
         const turborustWasmJitDispatch = function turborustWasmJitDispatch () {
             if (jitDisabledForThread) {
-                return callJsTimed(this, arguments);
+                return callJsTimed(this, arguments, 'disabled');
             }
             for (let i = 0; i < numParams; i++) {
-                if (typeof arguments[i] !== 'number') {
-                    return callJsTimed(this, arguments);
+                const a = arguments[i];
+                if (typeof a === 'number') {
+                    coercedArgs[i] = a;
+                } else if (typeof a === 'boolean') {
+                    coercedArgs[i] = a ? 1 : 0;
+                } else if (typeof a === 'string' && a.length > 0) {
+                    const n = +a;
+                    if (Number.isFinite(n)) {
+                        coercedArgs[i] = n;
+                    } else {
+                        return callJsTimed(this, arguments, 'arg_str');
+                    }
+                } else {
+                    return callJsTimed(this, arguments, 'arg_str');
                 }
             }
             for (let i = 0; i < nVars; i++) {
-                if (typeof boundVars[i].value !== 'number') {
-                    return callJsTimed(this, arguments);
+                const v = boundVars[i].value;
+                if (typeof v === 'number') {
+                    entryVarSnapshot[i] = v;
+                } else if (typeof v === 'boolean') {
+                    entryVarSnapshot[i] = v ? 1 : 0;
+                } else if (v === '') {
+                    entryVarSnapshot[i] = 0;
+                } else if (typeof v === 'string') {
+                    const n = +v;
+                    if (Number.isFinite(n)) {
+                        entryVarSnapshot[i] = n;
+                    } else {
+                        return callJsTimed(this, arguments, 'var_str');
+                    }
+                } else {
+                    return callJsTimed(this, arguments, 'var_str');
                 }
             }
             const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
@@ -2347,7 +2379,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     const desc = listDescs[i];
                     if (!desc.isValList && desc.hasNumeric) {
                         if (!fastLists.syncListToWasmForJit(boundLists[i])) {
-                            return callJsTimed(this, arguments);
+                            return callJsTimed(this, arguments, 'list_has_str');
                         }
                     }
                 }
@@ -2357,7 +2389,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 if (nVars > 0) {
                     const varsView = getVarsView();
                     for (let i = 0; i < nVars; i++) {
-                        varsView[i] = boundVars[i].value;
+                        varsView[i] = entryVarSnapshot[i];
                     }
                 }
                 for (let i = 0; i < nLists; i++) {
@@ -2386,19 +2418,18 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 if (numParams === 0) {
                     ret = runWasm(varsPtr, listsPtr);
                 } else if (numParams === 1) {
-                    ret = runWasm(varsPtr, listsPtr, arguments[0]);
+                    ret = runWasm(varsPtr, listsPtr, coercedArgs[0]);
                 } else if (numParams === 2) {
-                    ret = runWasm(varsPtr, listsPtr, arguments[0], arguments[1]);
+                    ret = runWasm(varsPtr, listsPtr, coercedArgs[0], coercedArgs[1]);
                 } else if (numParams === 3) {
-                    ret = runWasm(varsPtr, listsPtr, arguments[0], arguments[1], arguments[2]);
+                    ret = runWasm(varsPtr, listsPtr, coercedArgs[0], coercedArgs[1], coercedArgs[2]);
                 } else {
-                    const callArgs = new Array(2 + numParams);
-                    callArgs[0] = varsPtr;
-                    callArgs[1] = listsPtr;
+                    callArgsBuf[0] = varsPtr;
+                    callArgsBuf[1] = listsPtr;
                     for (let i = 0; i < numParams; i++) {
-                        callArgs[i + 2] = arguments[i];
+                        callArgsBuf[i + 2] = coercedArgs[i];
                     }
-                    ret = runWasm.apply(null, callArgs);
+                    ret = runWasm.apply(null, callArgsBuf);
                 }
 
                 if (anyListMutated || strPool) {
@@ -2407,13 +2438,16 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 if (nVars > 0) {
                     const varsViewOut = getVarsView();
                     for (let i = 0; i < nVars; i++) {
-                        boundVars[i].value = varsViewOut[i];
+                        const outV = varsViewOut[i];
+                        if (outV !== entryVarSnapshot[i] || typeof boundVars[i].value === 'number') {
+                            boundVars[i].value = outV;
+                        }
                     }
                 }
                 for (let i = 0; i < nLists; i++) {
                     const desc = listDescs[i];
                     if (desc.isValList && desc.mutated && hasDirectWasmValLists) {
-                        // Zero-copy exit: keep list in Rust `val_list` and only flush lazily if JS accesses it!
+                        // Zero-copy exit: keep list in Rust `val_list`; JS reads/writes it in O(1) directly!
                         boundLists[i]._trValListDirty = true;
                         boundLists[i]._monitorUpToDate = false;
                     } else if (!desc.isValList && desc.mutated && desc.hasNumeric) {
@@ -2426,7 +2460,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 jitDisabledForThread = true;
                 ranWasm = false;
                 recordJitError(procLabel, err);
-                return callJsTimed(this, arguments);
+                return callJsTimed(this, arguments, 'wasm_err');
             } finally {
                 if (boundWasmPenSkin || deferredPosDirty || deferredPenSkin) {
                     flushDeferredPenPos();

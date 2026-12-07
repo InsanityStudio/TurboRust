@@ -420,6 +420,90 @@ impl StringPool {
         }
     }
 
+    pub fn set_val_list_num(&mut self, handle: u32, idx0: u32, n: f64) {
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            let i = idx0 as usize;
+            if i < list.len() {
+                list[i] = box_num(n);
+            }
+        }
+    }
+
+    pub fn set_val_list_str(&mut self, handle: u32, idx0: u32, s: &str) {
+        let h = self.intern(s);
+        if self.strings.len() > self.persist_mark {
+            self.persist_mark = self.strings.len();
+        }
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            let i = idx0 as usize;
+            if i < list.len() {
+                list[i] = box_str(h);
+            }
+        }
+    }
+
+    pub fn insert_val_list_num(&mut self, handle: u32, idx0: u32, n: f64) {
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            let i = idx0 as usize;
+            if i <= list.len() {
+                list.insert(i, box_num(n));
+            }
+        }
+    }
+
+    pub fn insert_val_list_str(&mut self, handle: u32, idx0: u32, s: &str) {
+        let h = self.intern(s);
+        if self.strings.len() > self.persist_mark {
+            self.persist_mark = self.strings.len();
+        }
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            let i = idx0 as usize;
+            if i <= list.len() {
+                list.insert(i, box_str(h));
+            }
+        }
+    }
+
+    pub fn delete_val_list(&mut self, handle: u32, idx0: u32) {
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            let i = idx0 as usize;
+            if i < list.len() {
+                list.remove(i);
+            }
+        }
+    }
+
+    pub fn pop_val_list(&mut self, handle: u32) {
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            list.pop();
+        }
+    }
+
+    pub fn find_val_list_num(&self, handle: u32, val: f64) -> i32 {
+        let Some(list) = self.val_lists.get(handle as usize) else {
+            return -1;
+        };
+        for (i, &bits) in list.iter().enumerate() {
+            if self.item_equals_f64(bits, val) {
+                return i as i32;
+            }
+        }
+        -1
+    }
+
+    pub fn find_val_list_str(&mut self, handle: u32, s: &str) -> i32 {
+        let target_h = self.intern(s);
+        let Some(list) = self.val_lists.get(handle as usize) else {
+            return -1;
+        };
+        for (i, &bits) in list.iter().enumerate() {
+            if self.item_equals_str(bits, target_h) {
+                return i as i32;
+            }
+        }
+        -1
+    }
+
     /// Backwards-compatible helpers for slot-addressed string lists (used by unit tests).
     pub fn clear_str_list(&mut self, slot: u32) {
         let h = self.ensure_slot_handle(slot);
