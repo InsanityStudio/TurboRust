@@ -81,8 +81,8 @@ impl<'a> Codegen<'a> {
         } else {
             for t in &self.proj.targets {
                 self.line(&format!(
-                    "TargetState::new({:?}_f64, {:?}_f64, {:?}_f64, {:?}_f64, {}, {}),",
-                    t.x, t.y, t.direction, t.size, t.visible, t.current_costume
+                    "TargetState::new({}, {}, {}, {}, {}, {}),",
+                    fmt_f64(t.x), fmt_f64(t.y), fmt_f64(t.direction), fmt_f64(t.size), t.visible, t.current_costume
                 ));
             }
         }
@@ -95,7 +95,7 @@ impl<'a> Codegen<'a> {
         self.line("forever_limit: 1,");
         for v in self.analyzed.vars.values() {
             let init_expr = match v.ty {
-                VarType::F64 => format!("{:?}_f64", json_to_f64(&v.init)),
+                VarType::F64 => fmt_f64(json_to_f64(&v.init)),
                 VarType::Value => json_to_value_expr(&v.init),
             };
             self.line(&format!("{}: {},", v.field_name, init_expr));
@@ -108,7 +108,7 @@ impl<'a> Codegen<'a> {
                     .init
                     .iter()
                     .map(|it| match l.ty {
-                        ListType::F64 => format!("{:?}_f64", json_to_f64(it)),
+                        ListType::F64 => fmt_f64(json_to_f64(it)),
                         ListType::Value => json_to_value_expr(it),
                     })
                     .collect();
@@ -684,16 +684,14 @@ fn run_main() {
         arg_map: &BTreeMap<String, String>,
     ) -> String {
         match input {
-            Sb3Input::Number(n) => format!("{n:?}_f64"),
+            Sb3Input::Number(n) => fmt_f64(*n),
             Sb3Input::StringLit(s) => {
                 if let Ok(n) = s.trim().parse::<f64>() {
-                    if n.is_finite() {
-                        return format!("{n:?}_f64");
-                    }
+                    return fmt_f64(n);
                 }
                 if let Some(hex) = s.strip_prefix('#') {
                     if let Ok(rgb) = u32::from_str_radix(hex, 16) {
-                        return format!("{:?}_f64", rgb as f64);
+                        return fmt_f64(rgb as f64);
                     }
                 }
                 "0.0_f64".to_string()
@@ -832,7 +830,7 @@ fn run_main() {
         arg_map: &BTreeMap<String, String>,
     ) -> String {
         match input {
-            Sb3Input::Number(n) => format!("Value::Num({n:?}_f64)"),
+            Sb3Input::Number(n) => format!("Value::Num({})", fmt_f64(*n)),
             Sb3Input::StringLit(s) => format!("Value::Str({s:?}.to_string())"),
             Sb3Input::VarRef { id, name } => {
                 if let Some(v) = self.analyzed.resolve_var(t_idx, Some(id), name) {
@@ -1053,13 +1051,27 @@ fn run_main() {
     }
 }
 
+fn fmt_f64(n: f64) -> String {
+    if n.is_nan() {
+        "f64::NAN".to_string()
+    } else if n.is_infinite() {
+        if n.is_sign_positive() {
+            "f64::INFINITY".to_string()
+        } else {
+            "f64::NEG_INFINITY".to_string()
+        }
+    } else {
+        format!("{n:?}_f64")
+    }
+}
+
 fn json_to_f64(v: &JsonValue) -> f64 {
     v.as_f64().filter(|n| n.is_finite()).unwrap_or(0.0)
 }
 
 fn json_to_value_expr(v: &JsonValue) -> String {
     match v {
-        JsonValue::Num(n) => format!("Value::Num({n:?}_f64)"),
+        JsonValue::Num(n) => format!("Value::Num({})", fmt_f64(*n)),
         JsonValue::Bool(b) => format!("Value::Bool({b})"),
         JsonValue::Str(s) => format!("Value::Str({s:?}.to_string())"),
         _ => "Value::Num(0.0)".to_string(),
