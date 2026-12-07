@@ -65,6 +65,37 @@ class PaperCanvas extends React.Component {
         // Make layers.
         setupLayers(this.props.format);
         updateTheme(this.props.theme);
+        this._wasHiddenZero = false;
+        if (typeof ResizeObserver === 'function' && this.canvas) {
+            this._resizeObserver = new ResizeObserver((entries) => {
+                const entry = entries && entries[0];
+                const cr = entry && entry.contentRect;
+                const w = cr ? Math.round(cr.width) : 0;
+                const h = cr ? Math.round(cr.height) : 0;
+                if (w <= 0 || h <= 0) {
+                    this._wasHiddenZero = true;
+                    return;
+                }
+                if (this._wasHiddenZero || !paper.view || paper.view.viewSize.width <= 0 || paper.view.viewSize.height <= 0) {
+                    this._wasHiddenZero = false;
+                    this.recalibrateSize(() => {
+                        if (!paper.view) return;
+                        const isBitmap = (
+                            this.props.format === Formats.BITMAP ||
+                            this.props.format === Formats.BITMAP_SKIP_CONVERT
+                        );
+                        if (this.shouldZoomToFit) {
+                            this.maybeZoomToFit(isBitmap);
+                        } else {
+                            setWorkspaceBounds(true /* clipEmpty */);
+                            clampViewBounds();
+                        }
+                        paper.view.draw();
+                    });
+                }
+            });
+            this._resizeObserver.observe(this.canvas);
+        }
         this.importImage(
             this.props.imageFormat, this.props.image, this.props.rotationCenterX, this.props.rotationCenterY);
     }
@@ -83,6 +114,10 @@ class PaperCanvas extends React.Component {
         }
     }
     componentWillUnmount () {
+        if (this._resizeObserver) {
+            this._resizeObserver.disconnect();
+            this._resizeObserver = null;
+        }
         this.clearQueuedImport();
         // shouldZoomToFit means the zoom level hasn't been initialized yet
         if (!this.shouldZoomToFit) {
@@ -345,6 +380,10 @@ class PaperCanvas extends React.Component {
             const elemSize = paper.DomElement.getSize(paper.view.element);
             elemSize.width = Math.round(elemSize.width);
             elemSize.height = Math.round(elemSize.height);
+            if (elemSize.width <= 0 || elemSize.height <= 0) {
+                this._wasHiddenZero = true;
+                return;
+            }
             paper.view.setViewSize(elemSize);
 
             if (callback) callback();

@@ -2580,15 +2580,35 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                     if (this.scrollbar) {
                         this.scrollbar.setContainerVisible(true);
                     }
-                    if (this.getFlyout()) {
-                        this.getFlyout().setContainerVisible(true);
+                    const flyout = this.getFlyout && this.getFlyout();
+                    if (flyout) {
+                        if (typeof flyout.setContainerVisible === 'function') {
+                            flyout.setContainerVisible(true);
+                        }
+                        if (typeof flyout.setVisible === 'function') {
+                            flyout.setVisible(true);
+                        }
+                        if (flyout.svgGroup_) {
+                            flyout.svgGroup_.style.display = 'block';
+                        }
                     }
                     const parentSvg = this.getParentSvg();
                     if (parentSvg) {
                         parentSvg.style.display = 'block';
                     }
+                    if (this.svgGroup_) {
+                        this.svgGroup_.style.display = 'block';
+                    }
+                    if (this.svgBlockCanvas_) {
+                        this.svgBlockCanvas_.style.display = '';
+                    }
                     if (this.toolbox_) {
-                        this.toolbox_.HtmlDiv.style.display = 'block';
+                        if (this.toolbox_.HtmlDiv) {
+                            this.toolbox_.HtmlDiv.style.display = 'block';
+                        }
+                        if (typeof this.toolbox_.setVisible === 'function') {
+                            this.toolbox_.setVisible(true);
+                        }
                     }
                     this.isVisible_ = true;
                     this.resize();
@@ -2596,10 +2616,25 @@ export const patchScratchBlocks = (ScratchBlocks) => {
                     if (isMainWorkspace(this) && this._trSpatialState && this._trSpatialState.tileCanvas) {
                         renderVisibleTiles(this, ScratchBlocks);
                     }
-                    const flyout = this.getFlyout && this.getFlyout();
                     if (flyout && flyout.workspace_ && flyout.workspace_.queueIntersectionCheck) {
                         flyout.workspace_.queueIntersectionCheck();
                     }
+                    // Post-layout rAF pass: when switching from Costumes/Sounds tab, TabPanel may
+                    // still report 0x0 during synchronous componentDidUpdate before browser layout.
+                    requestAnimationFrame(() => {
+                        if (!this.isVisible_ || this.disposed_) return;
+                        if (this._trSpatialState) {
+                            this._trSpatialState.cachedSvgRect = null;
+                        }
+                        this.resize();
+                        this.queueIntersectionCheck();
+                        if (isMainWorkspace(this) && this._trSpatialState && this._trSpatialState.tileCanvas) {
+                            renderVisibleTiles(this, ScratchBlocks);
+                        }
+                        if (flyout && flyout.workspace_ && flyout.workspace_.queueIntersectionCheck) {
+                            flyout.workspace_.queueIntersectionCheck();
+                        }
+                    });
                     return;
                 }
                 origSetVisible.call(this, isVisible);

@@ -542,10 +542,10 @@ class Blocks extends React.Component {
             this.workspace.scrollX = scrollX;
             this.workspace.scrollY = scrollY;
             this.workspace.scale = scale;
-            this.workspace.resize();
-            if (this.workspace.intersectionObserver) {
-                this.workspace.intersectionObserver.checkForIntersections();
-            }
+        }
+        this.workspace.resize();
+        if (this.workspace.intersectionObserver) {
+            this.workspace.intersectionObserver.checkForIntersections();
         }
 
         // Clear the undo state of the workspace since this is a
