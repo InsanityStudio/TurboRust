@@ -125,8 +125,8 @@ impl<'a> Codegen<'a> {
         self.line("start_time: std::time::Instant::now(),");
         self.line("stopped: false,");
         self.line("forever_limit: 1,");
-        self.line("mouse_x: 0.0,");
-        self.line("mouse_y: 0.0,");
+        self.line("mouse_x: 1.0,");
+        self.line("mouse_y: 1.0,");
         self.line("mouse_down: false,");
         self.line("keys_down: [false; 256],");
         for v in self.analyzed.vars.values() {
