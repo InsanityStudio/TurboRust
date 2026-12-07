@@ -99,7 +99,10 @@ export const syncListToWasmForJit = (list) => {
     if (!store || !wasmMemory || !list) {
         return false;
     }
-    flushValListIfDirty(list);
+    if (list._trValListDirty) {
+        // List currently lives in Rust `val_list` (mixed/string); never flush it to JS just to fail numeric promotion!
+        return false;
+    }
     checkWasmBufferGrowth();
     if (list._trLen < 0) {
         if (!tryPromoteJsToWasm(list)) {

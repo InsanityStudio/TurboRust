@@ -584,11 +584,11 @@ class IrEncoder {
     }
 
     getVarSlot (variable) {
-        if (!variable || !variable.id || variable.isCloud) return (this.fail(), 0);
+        if (!variable || !variable.id || variable.isCloud) return (this.fail('cloud_or_bad_var'), 0);
         const key = varKey(variable);
         let slot = this.varMap.get(key);
         if (slot === undefined) {
-            if (this.vars.length >= 246) return (this.fail(), 0);
+            if (this.vars.length >= 246) return (this.fail('max_vars'), 0);
             slot = this.vars.length;
             this.vars.push({scope: variable.scope, id: variable.id, name: variable.name});
             this.varMap.set(key, slot);
@@ -597,12 +597,12 @@ class IrEncoder {
     }
 
     getStrVarSlot (variable) {
-        if (!variable || !variable.id || variable.isCloud) return (this.fail(), 0);
+        if (!variable || !variable.id || variable.isCloud) return (this.fail('cloud_or_bad_strvar'), 0);
         this.usesStrings = true;
         const key = varKey(variable);
         let slot = this.strVarMap.get(key);
         if (slot === undefined) {
-            if (this.strVars.length >= 64) return (this.fail(), 0);
+            if (this.strVars.length >= 64) return (this.fail('max_str_vars'), 0);
             slot = this.strVars.length;
             this.strVars.push({scope: variable.scope, id: variable.id, name: variable.name});
             this.strVarMap.set(key, slot);
@@ -611,7 +611,7 @@ class IrEncoder {
     }
 
     getListSlot (list, isMutated, isStr = false, isNeutral = false) {
-        if (!list || !list.id) return (this.fail(), 0);
+        if (!list || !list.id) return (this.fail('bad_list'), 0);
         const key = `${list.scope}:${list.id}`;
         const forcedVal = Boolean(this.forcedValListKeys && this.forcedValListKeys.has(key));
         const isVal = Boolean(isStr || forcedVal);
@@ -620,7 +620,7 @@ class IrEncoder {
         }
         let slot = this.listMap.get(key);
         if (slot === undefined) {
-            if (this.lists.length >= 64) return (this.fail(), 0);
+            if (this.lists.length >= 64) return (this.fail('max_lists'), 0);
             slot = this.lists.length;
             this.lists.push({
                 scope: list.scope,
@@ -1351,13 +1351,13 @@ class IrEncoder {
                     return true;
                 }
             }
-            return this.fail();
+            return this.fail('pen_color_expr');
         case StackOpcode.PEN_COLOR_PARAM_SET:
         case StackOpcode.PEN_COLOR_PARAM_CHANGE: {
-            if (!node.param || node.param.opcode !== InputOpcode.CONSTANT) return this.fail();
+            if (!node.param || node.param.opcode !== InputOpcode.CONSTANT) return this.fail('pen_param_dyn');
             const pName = String(node.param.inputs.value || '').toLowerCase();
             const pId = PEN_PARAMS.indexOf(pName);
-            if (pId < 0) return this.fail();
+            if (pId < 0) return this.fail('pen_param_unknown');
             const opcode = op === StackOpcode.PEN_COLOR_PARAM_CHANGE ? OP_PEN_CHANGE_PARAM : OP_PEN_SET_PARAM;
             return this.emitNumber(node.value) && (this.bytes.push(opcode, pId), true);
         }
@@ -1387,7 +1387,7 @@ class IrEncoder {
         case StackOpcode.LOOKS_EFFECT_SET:
         case StackOpcode.LOOKS_EFFECT_CHANGE: {
             const fxId = LOOKS_EFFECTS.indexOf(String(node.effect || '').toLowerCase());
-            if (fxId < 0) return this.fail();
+            if (fxId < 0) return this.fail('looks_fx_unknown');
             const opcode = op === StackOpcode.LOOKS_EFFECT_CHANGE ? OP_LOOKS_CHANGE_EFFECT : OP_LOOKS_SET_EFFECT;
             return this.emitNumber(node.value) && (this.bytes.push(opcode, fxId), true);
         }
@@ -1396,11 +1396,11 @@ class IrEncoder {
         case StackOpcode.PROCEDURE_CALL: {
             const args = Array.isArray(node.arguments) ? node.arguments : [];
             if (args.length > 32 || !node.variant) {
-                return this.fail();
+                return this.fail('callp_args_gt_32');
             }
             const procData = this.irProcedures && this.irProcedures[node.variant];
             if (!procData || procData.yields) {
-                return this.fail();
+                return this.fail('callp_yields');
             }
 
             // Try inlining non-recursive, void, no-early-stop helper procedures directly into WASM IR!
@@ -1539,7 +1539,13 @@ class IrEncoder {
  *
  * Returns a factory wrapper `(jsFactory) => (thread) => fn` or `null` if ineligible.
  */
-export const tryCompileProcedureToWasm = (script, irProcedures = null, targetName = null, extraStrVarKeys = null) => {
+export const tryCompileProcedureToWasm = (
+    script,
+    irProcedures = null,
+    targetName = null,
+    extraStrVarKeys = null,
+    extraValListKeys = null
+) => {
     if (
         !fastLists.isWasmReady() ||
         !script ||
@@ -1582,7 +1588,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     };
 
     const procLabel = script.procedureCode || script.procedureVariant || 'wasm_proc';
-    let encoder = runEncodePass(null);
+    let encoder = runEncodePass(extraValListKeys || null);
     if (!encoder.emitStack(script.stack)) {
         if (encoder.failReason) {
             recordJitRejected(procLabel, encoder.failReason);
@@ -1593,7 +1599,11 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     let encoded = encoder.finalize();
     if (!encoded && encoder.mixedValListKeys && encoder.mixedValListKeys.size > 0) {
         // Pass 2: re-encode with all mixed/string lists pinned to unified NaN-boxed Rust `val_list`s
-        encoder = runEncodePass(encoder.mixedValListKeys);
+        const mergedValLists = new Set(extraValListKeys || []);
+        for (const k of encoder.mixedValListKeys) {
+            mergedValLists.add(k);
+        }
+        encoder = runEncodePass(mergedValLists);
         if (!encoder.emitStack(script.stack)) {
             if (encoder.failReason) {
                 recordJitRejected(procLabel, encoder.failReason);
@@ -1616,8 +1626,9 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     try {
         wasmBytes = compileIrToWasm(encoded.ir, encoded.consts);
         fastLists.syncAllViewsAfterJit();
-    } catch (_) {
+    } catch (e) {
         fastLists.syncAllViewsAfterJit();
+        recordJitRejected(procLabel, `ir_err:${e && e.message ? e.message : 'compile'}`);
         return null;
     }
     if (!wasmBytes || wasmBytes.length < 8) return null;
@@ -1625,7 +1636,8 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     let wasmModule;
     try {
         wasmModule = new WebAssembly.Module(wasmBytes);
-    } catch (_) {
+    } catch (e) {
+        recordJitRejected(procLabel, `wasm_mod:${e && e.message ? e.message : 'invalid'}`);
         return null;
     }
 
@@ -2327,6 +2339,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         let jitDisabledForThread = false;
         let promotedDispatch = null;
         let varStrPromoteAttempted = Boolean(extraStrVarKeys && extraStrVarKeys.size >= 8);
+        let valListPromoteAttempted = Boolean(extraValListKeys && extraValListKeys.size >= 16);
         const entryVarSnapshot = nVars > 0 ? new Float64Array(nVars) : null;
         const coercedArgs = numParams > 0 ? new Float64Array(numParams) : null;
         const callArgsBuf = numParams > 3 ? new Array(2 + numParams) : null;
@@ -2359,7 +2372,13 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     }
                 }
                 if (added) {
-                    const recompiled = tryCompileProcedureToWasm(script, irProcedures, targetName, nextExtra);
+                    const recompiled = tryCompileProcedureToWasm(
+                        script,
+                        irProcedures,
+                        targetName,
+                        nextExtra,
+                        extraValListKeys
+                    );
                     if (recompiled) {
                         const newFn = recompiled(jsFactoryOrGetter, isLazy)(thread);
                         if (newFn && newFn._isWasmJit) {
@@ -2370,6 +2389,43 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 }
             }
             return callJsTimed(self, args, 'var_str');
+        };
+
+        const tryPromoteValListsAndRun = (self, args) => {
+            if (!valListPromoteAttempted) {
+                valListPromoteAttempted = true;
+                const nextExtraLists = new Set(extraValListKeys || []);
+                let added = false;
+                for (let k = 0; k < nLists; k++) {
+                    const desc = listDescs[k];
+                    if (!desc.isValList && desc.hasNumeric) {
+                        const bl = boundLists[k];
+                        if (bl._trValListDirty || !fastLists.syncListToWasmForJit(bl)) {
+                            if (desc.key && !nextExtraLists.has(desc.key)) {
+                                nextExtraLists.add(desc.key);
+                                added = true;
+                            }
+                        }
+                    }
+                }
+                if (added) {
+                    const recompiled = tryCompileProcedureToWasm(
+                        script,
+                        irProcedures,
+                        targetName,
+                        extraStrVarKeys,
+                        nextExtraLists
+                    );
+                    if (recompiled) {
+                        const newFn = recompiled(jsFactoryOrGetter, isLazy)(thread);
+                        if (newFn && newFn._isWasmJit) {
+                            promotedDispatch = newFn;
+                            return promotedDispatch.apply(self, args);
+                        }
+                    }
+                }
+            }
+            return callJsTimed(self, args, 'list_has_str');
         };
 
         const turborustWasmJitDispatch = function turborustWasmJitDispatch () {
@@ -2426,7 +2482,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     const desc = listDescs[i];
                     if (!desc.isValList && desc.hasNumeric) {
                         if (!fastLists.syncListToWasmForJit(boundLists[i])) {
-                            return callJsTimed(this, arguments, 'list_has_str');
+                            return tryPromoteValListsAndRun(this, arguments);
                         }
                     }
                 }
