@@ -177,31 +177,41 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("}\n");
 
-        // Pre-scan which hats contain a top-level `control_forever` loop so we can split them
-        // into cooperative `_init` (runs once) + `_tick` (steps once per frame across all hats!).
-        let mut hat_forever_body: Vec<Option<&'a str>> = Vec::with_capacity(self.analyzed.hats.len());
-        let mut hat_forever_block: Vec<Option<&'a str>> = Vec::with_capacity(self.analyzed.hats.len());
+        // Pre-scan which hats contain a top-level `control_forever` (or tail `control_while`) loop
+        // so we can split them into cooperative `_init` (runs once) + `_tick` (steps once per frame!).
+        enum HatLoop<'a> {
+            Forever { block_id: &'a str, body: Option<&'a str> },
+            While { block_id: &'a str, body: Option<&'a str> },
+        }
+        let mut hat_loops: Vec<Option<HatLoop<'a>>> = Vec::with_capacity(self.analyzed.hats.len());
         for h in &self.analyzed.hats {
             let target = &self.proj.targets[h.target_idx];
             let mut cur = h.first_block.as_deref();
-            let mut found_blk: Option<&'a str> = None;
-            let mut found_body: Option<&'a str> = None;
+            let mut found: Option<HatLoop<'a>> = None;
             let mut guard = 0usize;
             while let Some(bid) = cur {
                 guard += 1;
                 if guard > 10_000 { break; }
                 let Some(b) = target.blocks.get(bid) else { break; };
                 if b.opcode == "control_forever" {
-                    found_blk = Some(b.id.as_str());
-                    if let Some(Sb3Input::BlockRef(sub)) = b.inputs.get("SUBSTACK") {
-                        found_body = Some(sub.as_str());
-                    }
+                    let body = match b.inputs.get("SUBSTACK") {
+                        Some(Sb3Input::BlockRef(sub)) => Some(sub.as_str()),
+                        _ => None,
+                    };
+                    found = Some(HatLoop::Forever { block_id: b.id.as_str(), body });
+                    break;
+                }
+                if b.opcode == "control_while" && b.next.is_none() {
+                    let body = match b.inputs.get("SUBSTACK") {
+                        Some(Sb3Input::BlockRef(sub)) => Some(sub.as_str()),
+                        _ => None,
+                    };
+                    found = Some(HatLoop::While { block_id: b.id.as_str(), body });
                     break;
                 }
                 cur = b.next.as_deref();
             }
-            hat_forever_block.push(found_blk);
-            hat_forever_body.push(found_body);
+            hat_loops.push(found);
         }
 
         // 3. Emit broadcast dispatchers (sync for broadcast-and-wait, queued per-frame for async broadcast)
@@ -224,7 +234,7 @@ impl<'a> Codegen<'a> {
             let mut calls = String::new();
             for &h_idx in hat_indices {
                 let _ = write!(calls, "if !self.stopped {{ self.{}(); }} ", self.analyzed.hats[h_idx].fn_name);
-                if hat_forever_block[h_idx].is_some() {
+                if hat_loops[h_idx].is_some() {
                     let _ = write!(calls, "self.active_hats[{h_idx}] = true; ");
                 }
             }
@@ -241,28 +251,65 @@ impl<'a> Codegen<'a> {
             self.emit_proc(p);
         }
 
-        // 5. Emit every hat script (_init + optional _tick for cooperative forever loops)
+        // 5. Emit every hat script (_init + optional _tick for cooperative forever/while loops)
         for (h_idx, h) in self.analyzed.hats.iter().enumerate() {
             let empty_args = BTreeMap::new();
+            let stop_at = match &hat_loops[h_idx] {
+                Some(HatLoop::Forever { block_id, .. }) | Some(HatLoop::While { block_id, .. }) => Some(*block_id),
+                None => None,
+            };
             self.line(&format!("pub fn {}(&mut self) {{", h.fn_name));
             self.indent += 1;
             self.emit_chain_until(
                 h.target_idx,
                 h.first_block.as_deref(),
-                hat_forever_block[h_idx],
+                stop_at,
                 &empty_args,
             );
             self.indent -= 1;
             self.line("}\n");
 
-            if hat_forever_block[h_idx].is_some() {
-                self.line(&format!("pub fn {}_tick(&mut self) {{", h.fn_name));
-                self.indent += 1;
-                if let Some(body_id) = hat_forever_body[h_idx] {
-                    self.emit_chain(h.target_idx, Some(body_id), &empty_args);
+            match &hat_loops[h_idx] {
+                Some(HatLoop::Forever { body, .. }) => {
+                    self.line(&format!("pub fn {}_tick(&mut self) {{", h.fn_name));
+                    self.indent += 1;
+                    if let Some(body_id) = *body {
+                        self.emit_chain(h.target_idx, Some(body_id), &empty_args);
+                    }
+                    self.indent -= 1;
+                    self.line("}\n");
                 }
-                self.indent -= 1;
-                self.line("}\n");
+                Some(HatLoop::While { block_id, body }) => {
+                    let target = &self.proj.targets[h.target_idx];
+                    let cond = target
+                        .blocks
+                        .get(*block_id)
+                        .map(|b| {
+                            self.emit_bool(
+                                h.target_idx,
+                                target,
+                                b.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
+                                &empty_args,
+                            )
+                        })
+                        .unwrap_or_else(|| "false".to_string());
+                    self.line(&format!("pub fn {}_tick(&mut self) {{", h.fn_name));
+                    self.indent += 1;
+                    self.line(&format!("if {cond} {{"));
+                    self.indent += 1;
+                    if let Some(body_id) = *body {
+                        self.emit_chain(h.target_idx, Some(body_id), &empty_args);
+                    }
+                    self.indent -= 1;
+                    self.line("} else {");
+                    self.indent += 1;
+                    self.line(&format!("self.active_hats[{h_idx}] = false;"));
+                    self.indent -= 1;
+                    self.line("}");
+                    self.indent -= 1;
+                    self.line("}\n");
+                }
+                None => {}
             }
         }
 
@@ -272,7 +319,7 @@ impl<'a> Codegen<'a> {
         for (h_idx, h) in self.analyzed.hats.iter().enumerate() {
             if matches!(h.kind, HatKind::GreenFlag) {
                 self.line(&format!("if !self.stopped {{ self.{}(); }}", h.fn_name));
-                if hat_forever_block[h_idx].is_some() {
+                if hat_loops[h_idx].is_some() {
                     self.line(&format!("self.active_hats[{h_idx}] = true;"));
                 }
             }
@@ -289,7 +336,7 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("}");
         for (h_idx, h) in self.analyzed.hats.iter().enumerate() {
-            if hat_forever_block[h_idx].is_some() {
+            if hat_loops[h_idx].is_some() {
                 self.line(&format!(
                     "if !self.stopped && self.active_hats[{h_idx}] {{ self.{}_tick(); }}",
                     h.fn_name
