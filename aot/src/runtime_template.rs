@@ -161,6 +161,40 @@ pub fn scratch_contains(haystack: &str, needle: &str) -> bool {
 }
 
 #[inline]
+pub fn scratch_join(mut a: String, b: &str) -> String {
+    a.push_str(b);
+    a
+}
+
+#[inline]
+pub fn scratch_days_since_2000() -> f64 {
+    const SECS_1970_TO_2000: f64 = 946_684_800.0;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(SECS_1970_TO_2000);
+    (secs - SECS_1970_TO_2000) / 86_400.0
+}
+
+#[inline]
+pub fn scratch_current(menu: &str) -> f64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match menu.to_lowercase().as_str() {
+        "second" => (secs % 60) as f64,
+        "minute" => ((secs / 60) % 60) as f64,
+        "hour" => ((secs / 3600) % 24) as f64,
+        "dayofweek" => (((secs / 86400) + 4) % 7 + 1) as f64,
+        "date" => (((secs / 86400) % 30) + 1) as f64,
+        "month" => (((secs / (86400 * 30)) % 12) + 1) as f64,
+        "year" => (1970 + secs / 31_557_600) as f64,
+        _ => 0.0,
+    }
+}
+
+#[inline]
 pub fn scratch_math_op(op: &str, n: f64) -> f64 {
     match op {
         "abs" => n.abs(),
@@ -367,6 +401,7 @@ pub struct TargetState {
     pub costume_idx: usize,
     pub pen_down: bool,
     pub pen_rgba: [u8; 4],
+    pub pen_hsva: [f64; 4], // color(0..100), sat(0..100), bri(0..100), trans(0..100)
     pub pen_size: f64,
 }
 
@@ -381,6 +416,7 @@ impl TargetState {
             costume_idx,
             pen_down: false,
             pen_rgba: [0, 0, 255, 255],
+            pen_hsva: [66.66, 100.0, 100.0, 0.0],
             pen_size: 1.0,
         }
     }
@@ -404,6 +440,55 @@ impl TargetState {
         let g = ((c >> 8) & 0xFF) as u8;
         let b = (c & 0xFF) as u8;
         self.pen_rgba = [r, g, b, if a == 0 { 255 } else { a }];
+    }
+
+    #[inline]
+    fn sync_rgba_from_hsva(&mut self) {
+        let h = scratch_mod(self.pen_hsva[0], 100.0) / 100.0 * 6.0;
+        let s = self.pen_hsva[1].clamp(0.0, 100.0) / 100.0;
+        let v = self.pen_hsva[2].clamp(0.0, 100.0) / 100.0;
+        let a = (1.0 - self.pen_hsva[3].clamp(0.0, 100.0) / 100.0).clamp(0.0, 1.0);
+        let c = v * s;
+        let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+        let m = v - c;
+        let (rf, gf, bf) = match h.floor() as i32 {
+            0 => (c, x, 0.0),
+            1 => (x, c, 0.0),
+            2 => (0.0, c, x),
+            3 => (0.0, x, c),
+            4 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+        self.pen_rgba = [
+            ((rf + m) * 255.0).round() as u8,
+            ((gf + m) * 255.0).round() as u8,
+            ((bf + m) * 255.0).round() as u8,
+            (a * 255.0).round() as u8,
+        ];
+    }
+
+    #[inline]
+    pub fn set_pen_param(&mut self, param: &str, val: f64) {
+        match param.to_lowercase().as_str() {
+            "color" => self.pen_hsva[0] = scratch_mod(val, 100.0),
+            "saturation" => self.pen_hsva[1] = val.clamp(0.0, 100.0),
+            "brightness" => self.pen_hsva[2] = val.clamp(0.0, 100.0),
+            "transparency" => self.pen_hsva[3] = val.clamp(0.0, 100.0),
+            _ => return,
+        }
+        self.sync_rgba_from_hsva();
+    }
+
+    #[inline]
+    pub fn change_pen_param(&mut self, param: &str, delta: f64) {
+        match param.to_lowercase().as_str() {
+            "color" => self.pen_hsva[0] = scratch_mod(self.pen_hsva[0] + delta, 100.0),
+            "saturation" => self.pen_hsva[1] = (self.pen_hsva[1] + delta).clamp(0.0, 100.0),
+            "brightness" => self.pen_hsva[2] = (self.pen_hsva[2] + delta).clamp(0.0, 100.0),
+            "transparency" => self.pen_hsva[3] = (self.pen_hsva[3] + delta).clamp(0.0, 100.0),
+            _ => return,
+        }
+        self.sync_rgba_from_hsva();
     }
 }
 

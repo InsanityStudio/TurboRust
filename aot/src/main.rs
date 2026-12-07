@@ -41,6 +41,7 @@ fn run_cli() {
     let mut do_build = false;
     let mut do_run = false;
     let mut bench_ticks: u64 = 1;
+    let mut opt_level: String = "2".to_string();
     let mut dump_ppm: Option<String> = None;
 
     let mut i = 2;
@@ -61,6 +62,10 @@ fn run_cli() {
             }
             "--bench-ticks" if i + 1 < args.len() => {
                 bench_ticks = args[i + 1].parse().unwrap_or(1);
+                i += 2;
+            }
+            "--opt" if i + 1 < args.len() => {
+                opt_level = args[i + 1].clone();
                 i += 2;
             }
             "--dump-ppm" if i + 1 < args.len() => {
@@ -141,13 +146,13 @@ fn run_cli() {
 
     if do_build {
         let bin_path = rs_path.with_extension(if cfg!(windows) { "exe" } else { "out" });
-        println!("Compiling with rustc -C opt-level=3 -C codegen-units=16 ...");
+        println!("Compiling with rustc -C opt-level={opt_level} -C codegen-units=16 ...");
         let t0 = std::time::Instant::now();
         let status = Command::new("rustc")
             .arg("--crate-name")
             .arg("turborust_project")
             .arg("-C")
-            .arg("opt-level=3")
+            .arg(format!("opt-level={opt_level}"))
             .arg("-C")
             .arg("codegen-units=16")
             .arg(&rs_path)
@@ -166,7 +171,12 @@ fn run_cli() {
         );
 
         if do_run {
-            let mut cmd = Command::new(&bin_path);
+            let exec_path = if bin_path.is_relative() {
+                PathBuf::from(".").join(&bin_path)
+            } else {
+                bin_path.clone()
+            };
+            let mut cmd = Command::new(&exec_path);
             cmd.arg("--bench-ticks").arg(bench_ticks.to_string());
             if let Some(ref ppm) = dump_ppm {
                 cmd.arg("--dump-ppm").arg(ppm);

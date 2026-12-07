@@ -538,6 +538,7 @@ pub fn is_supported_opcode(op: &str) -> bool {
             | "control_for_each"
             | "control_stop"
             | "control_wait"
+            | "control_wait_until"
             // Operators
             | "operator_add"
             | "operator_subtract"

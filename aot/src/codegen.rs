@@ -59,6 +59,7 @@ impl<'a> Codegen<'a> {
         self.line("pub struct ProjectState {");
         self.indent += 1;
         self.line(&format!("pub targets: [TargetState; {}],", self.proj.targets.len().max(1)));
+        self.line(&format!("pub active_hats: [bool; {}],", self.analyzed.hats.len().max(1)));
         self.line("pub pen: PenBuffer,");
         self.line("pub rng: Rng,");
         self.line("pub start_time: std::time::Instant,");
@@ -105,6 +106,7 @@ impl<'a> Codegen<'a> {
         }
         self.indent -= 1;
         self.line("],");
+        self.line(&format!("active_hats: [false; {}],", self.analyzed.hats.len().max(1)));
         self.line("pen: PenBuffer::new(),");
         self.line("rng: Rng::new(),");
         self.line("start_time: std::time::Instant::now(),");
@@ -173,6 +175,33 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("}\n");
 
+        // Pre-scan which hats contain a top-level `control_forever` loop so we can split them
+        // into cooperative `_init` (runs once) + `_tick` (steps once per frame across all hats!).
+        let mut hat_forever_body: Vec<Option<&'a str>> = Vec::with_capacity(self.analyzed.hats.len());
+        let mut hat_forever_block: Vec<Option<&'a str>> = Vec::with_capacity(self.analyzed.hats.len());
+        for h in &self.analyzed.hats {
+            let target = &self.proj.targets[h.target_idx];
+            let mut cur = h.first_block.as_deref();
+            let mut found_blk: Option<&'a str> = None;
+            let mut found_body: Option<&'a str> = None;
+            let mut guard = 0usize;
+            while let Some(bid) = cur {
+                guard += 1;
+                if guard > 10_000 { break; }
+                let Some(b) = target.blocks.get(bid) else { break; };
+                if b.opcode == "control_forever" {
+                    found_blk = Some(b.id.as_str());
+                    if let Some(Sb3Input::BlockRef(sub)) = b.inputs.get("SUBSTACK") {
+                        found_body = Some(sub.as_str());
+                    }
+                    break;
+                }
+                cur = b.next.as_deref();
+            }
+            hat_forever_block.push(found_blk);
+            hat_forever_body.push(found_body);
+        }
+
         // 3. Emit broadcast dispatcher
         self.line("pub fn broadcast(&mut self, msg: &str) {");
         self.indent += 1;
@@ -182,6 +211,9 @@ impl<'a> Codegen<'a> {
             let mut calls = String::new();
             for &h_idx in hat_indices {
                 let _ = write!(calls, "self.{}(); ", self.analyzed.hats[h_idx].fn_name);
+                if hat_forever_block[h_idx].is_some() {
+                    let _ = write!(calls, "self.active_hats[{h_idx}] = true; ");
+                }
             }
             self.line(&format!("{:?} => {{ {} }}", msg, calls));
         }
@@ -196,22 +228,53 @@ impl<'a> Codegen<'a> {
             self.emit_proc(p);
         }
 
-        // 5. Emit every hat script
-        for h in &self.analyzed.hats {
+        // 5. Emit every hat script (_init + optional _tick for cooperative forever loops)
+        for (h_idx, h) in self.analyzed.hats.iter().enumerate() {
+            let empty_args = BTreeMap::new();
             self.line(&format!("pub fn {}(&mut self) {{", h.fn_name));
             self.indent += 1;
-            let empty_args = BTreeMap::new();
-            self.emit_chain(h.target_idx, h.first_block.as_deref(), &empty_args);
+            self.emit_chain_until(
+                h.target_idx,
+                h.first_block.as_deref(),
+                hat_forever_block[h_idx],
+                &empty_args,
+            );
             self.indent -= 1;
             self.line("}\n");
+
+            if hat_forever_block[h_idx].is_some() {
+                self.line(&format!("pub fn {}_tick(&mut self) {{", h.fn_name));
+                self.indent += 1;
+                if let Some(body_id) = hat_forever_body[h_idx] {
+                    self.emit_chain(h.target_idx, Some(body_id), &empty_args);
+                }
+                self.indent -= 1;
+                self.line("}\n");
+            }
         }
 
-        // 6. Entry point: run_green_flag()
+        // 6. Entry point: run_green_flag() + cooperative step_frame()
         self.line("pub fn run_green_flag(&mut self) {");
         self.indent += 1;
-        for h in &self.analyzed.hats {
+        for (h_idx, h) in self.analyzed.hats.iter().enumerate() {
             if matches!(h.kind, HatKind::GreenFlag) {
                 self.line(&format!("if !self.stopped {{ self.{}(); }}", h.fn_name));
+                if hat_forever_block[h_idx].is_some() {
+                    self.line(&format!("self.active_hats[{h_idx}] = true;"));
+                }
+            }
+        }
+        self.indent -= 1;
+        self.line("}\n");
+
+        self.line("pub fn step_frame(&mut self) {");
+        self.indent += 1;
+        for (h_idx, h) in self.analyzed.hats.iter().enumerate() {
+            if hat_forever_block[h_idx].is_some() {
+                self.line(&format!(
+                    "if !self.stopped && self.active_hats[{h_idx}] {{ self.{}_tick(); }}",
+                    h.fn_name
+                ));
             }
         }
         self.indent -= 1;
@@ -284,9 +347,16 @@ fn run_main() {
     }
 
     let mut state = Box::new(ProjectState::new());
-    state.forever_limit = bench_ticks;
-    let t0 = std::time::Instant::now();
+    state.forever_limit = 1;
+    let t_init = std::time::Instant::now();
     state.run_green_flag();
+    let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..bench_ticks {
+        if state.stopped { break; }
+        state.step_frame();
+    }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let avg_ms = elapsed_ms / (bench_ticks.max(1) as f64);
     let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
@@ -300,8 +370,8 @@ fn run_main() {
         }
     }
     println!(
-        "TURBORUST_AOT_BENCH ticks={} total_ms={:.3} avg_ms={:.3} fps={:.1} pen_lines={}",
-        bench_ticks, elapsed_ms, avg_ms, fps, state.pen.total_lines_ever
+        "TURBORUST_AOT_BENCH init_ms={:.3} ticks={} total_ms={:.3} avg_ms={:.3} fps={:.1} pen_lines={}",
+        init_ms, bench_ticks, elapsed_ms, avg_ms, fps, state.pen.total_lines_ever
     );
 }
 "#,
@@ -336,12 +406,25 @@ fn run_main() {
     fn emit_chain(
         &mut self,
         t_idx: usize,
+        cur: Option<&'a str>,
+        arg_map: &BTreeMap<String, String>,
+    ) {
+        self.emit_chain_until(t_idx, cur, None, arg_map);
+    }
+
+    fn emit_chain_until(
+        &mut self,
+        t_idx: usize,
         mut cur: Option<&'a str>,
+        stop_at: Option<&str>,
         arg_map: &BTreeMap<String, String>,
     ) {
         let target = &self.proj.targets[t_idx];
         let mut visited = 0usize;
         while let Some(bid) = cur {
+            if stop_at == Some(bid) {
+                break;
+            }
             visited += 1;
             if visited > 100_000 {
                 break;
@@ -701,6 +784,24 @@ fn run_main() {
                 let col = self.emit_num(t_idx, target, block.inputs.get("COLOR").unwrap_or(&Sb3Input::Empty), arg_map);
                 self.line(&format!("self.targets[{t_idx}].set_pen_color_num({col});"));
             }
+            "pen_setPenColorParamTo" => {
+                let p = self.emit_str(t_idx, target, block.inputs.get("COLOR_PARAM").unwrap_or(&Sb3Input::Empty), arg_map);
+                let v = self.emit_num(t_idx, target, block.inputs.get("VALUE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("{{ let _p = {p}; let _v = {v}; self.targets[{t_idx}].set_pen_param(&_p, _v); }}"));
+            }
+            "pen_changePenColorParamBy" => {
+                let p = self.emit_str(t_idx, target, block.inputs.get("COLOR_PARAM").unwrap_or(&Sb3Input::Empty), arg_map);
+                let v = self.emit_num(t_idx, target, block.inputs.get("VALUE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("{{ let _p = {p}; let _v = {v}; self.targets[{t_idx}].change_pen_param(&_p, _v); }}"));
+            }
+            "pen_setPenHueToNumber" => {
+                let v = self.emit_num(t_idx, target, block.inputs.get("HUE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("{{ let _v = {v}; self.targets[{t_idx}].set_pen_param(\"color\", _v * 0.5); }}"));
+            }
+            "pen_changePenHueBy" => {
+                let v = self.emit_num(t_idx, target, block.inputs.get("HUE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("{{ let _v = {v}; self.targets[{t_idx}].change_pen_param(\"color\", _v * 0.5); }}"));
+            }
             "pen_setPenSizeTo" => {
                 let sz = self.emit_num(t_idx, target, block.inputs.get("SIZE").unwrap_or(&Sb3Input::Empty), arg_map);
                 self.line(&format!("self.targets[{t_idx}].pen_size = ({sz}).clamp(1.0, 1200.0);"));
@@ -711,6 +812,24 @@ fn run_main() {
                     "self.targets[{t_idx}].pen_size = (self.targets[{t_idx}].pen_size + ({dz})).clamp(1.0, 1200.0);"
                 ));
             }
+            "control_for_each" => {
+                let count = self.emit_num(t_idx, target, block.inputs.get("VALUE").unwrap_or(&Sb3Input::Empty), arg_map);
+                if let Some(fld) = block.fields.get("VARIABLE") {
+                    if let Some(v) = self.analyzed.resolve_var(t_idx, fld.id.as_deref(), &fld.value) {
+                        self.line(&format!("for _fi in 1..=(({count}).floor().max(0.0) as usize) {{"));
+                        self.indent += 1;
+                        match v.ty {
+                            VarType::F64 => self.line(&format!("self.{} = _fi as f64;", v.field_name)),
+                            VarType::Value => self.line(&format!("self.{} = Value::Num(_fi as f64);", v.field_name)),
+                        }
+                        if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
+                            self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
+                        }
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                }
+            }
             "looks_show" => self.line(&format!("self.targets[{t_idx}].visible = true;")),
             "looks_hide" => self.line(&format!("self.targets[{t_idx}].visible = false;")),
             "looks_setsizeto" => {
@@ -720,6 +839,15 @@ fn run_main() {
             "looks_changesizeby" => {
                 let dz = self.emit_num(t_idx, target, block.inputs.get("CHANGE").unwrap_or(&Sb3Input::Empty), arg_map);
                 self.line(&format!("self.targets[{t_idx}].size += {dz};"));
+            }
+            "looks_nextcostume" => {
+                let n = target.costume_names.len().max(1);
+                self.line(&format!("self.targets[{t_idx}].costume_idx = (self.targets[{t_idx}].costume_idx + 1) % {n};"));
+            }
+            "looks_switchcostumeto" => {
+                let n = target.costume_names.len().max(1);
+                let c = self.emit_num(t_idx, target, block.inputs.get("COSTUME").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].costume_idx = (scratch_mod(({c}).round() - 1.0, {n}.0) as usize) % {n};"));
             }
             "sensing_resettimer" => self.line("self.start_time = std::time::Instant::now();"),
             _ => {
@@ -858,7 +986,13 @@ fn run_main() {
                     "motion_yposition" => format!("self.targets[{t_idx}].y"),
                     "motion_direction" => format!("self.targets[{t_idx}].direction"),
                     "looks_size" => format!("self.targets[{t_idx}].size"),
+                    "looks_costumenumbername" => format!("((self.targets[{t_idx}].costume_idx + 1) as f64)"),
                     "sensing_timer" => "self.start_time.elapsed().as_secs_f64()".to_string(),
+                    "sensing_dayssince2000" => "scratch_days_since_2000()".to_string(),
+                    "sensing_current" => {
+                        let m = b.fields.get("CURRENTMENU").map(|f| f.value.as_str()).unwrap_or("second");
+                        format!("scratch_current({m:?})")
+                    }
                     "operator_lt" | "operator_gt" | "operator_equals" | "operator_and"
                     | "operator_or" | "operator_not" | "operator_contains"
                     | "data_listcontainsitem" | "argument_reporter_boolean" => {
@@ -900,7 +1034,7 @@ fn run_main() {
                 };
                 match b.opcode.as_str() {
                     "operator_join" => format!(
-                        "Value::Str(format!(\"{{}}{{}}\", {}, {}))",
+                        "Value::Str(scratch_join({}, &({})))",
                         self.emit_str(t_idx, target, b.inputs.get("STRING1").unwrap_or(&Sb3Input::Empty), arg_map),
                         self.emit_str(t_idx, target, b.inputs.get("STRING2").unwrap_or(&Sb3Input::Empty), arg_map),
                     ),
@@ -950,6 +1084,24 @@ fn run_main() {
     ) -> String {
         match input {
             Sb3Input::StringLit(s) => format!("{s:?}.to_string()"),
+            Sb3Input::BlockRef(bid) => {
+                if let Some(b) = target.blocks.get(bid) {
+                    if b.opcode == "pen_menu_colorParam" {
+                        if let Some(f) = b.fields.get("colorParam") {
+                            return format!("{:?}.to_string()", f.value);
+                        }
+                    } else if b.opcode == "looks_costume" {
+                        if let Some(f) = b.fields.get("COSTUME") {
+                            return format!("{:?}.to_string()", f.value);
+                        }
+                    } else if b.opcode == "sensing_keyoptions" {
+                        if let Some(f) = b.fields.get("KEY_OPTION") {
+                            return format!("{:?}.to_string()", f.value);
+                        }
+                    }
+                }
+                format!("({}).to_str()", self.emit_val(t_idx, target, input, arg_map))
+            }
             _ => format!("({}).to_str()", self.emit_val(t_idx, target, input, arg_map)),
         }
     }
