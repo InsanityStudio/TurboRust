@@ -131,6 +131,8 @@ fn run_cli() {
         println!("Compiling with rustc -C opt-level=3 ...");
         let t0 = std::time::Instant::now();
         let status = Command::new("rustc")
+            .arg("--crate-name")
+            .arg("turborust_project")
             .arg("-C")
             .arg("opt-level=3")
             .arg(&rs_path)
