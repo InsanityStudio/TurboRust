@@ -193,9 +193,20 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("}\n");
 
-        // 8. Native CLI main()
+        // 8. Native CLI main() (64 MB stack + boxed ProjectState for Windows compatibility)
         self.out.push_str(
             r#"fn main() {
+    let handle = std::thread::Builder::new()
+        .name("turborust-runtime".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_main)
+        .expect("Failed to spawn runtime thread");
+    if let Err(e) = handle.join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
+fn run_main() {
     let args: Vec<String> = std::env::args().collect();
     let mut bench_ticks: u64 = 1;
     let mut print_vars = false;
@@ -220,7 +231,7 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    let mut state = ProjectState::new();
+    let mut state = Box::new(ProjectState::new());
     state.forever_limit = bench_ticks;
     let t0 = std::time::Instant::now();
     state.run_green_flag();
@@ -803,7 +814,10 @@ impl<'a> Codegen<'a> {
                     | "data_listcontainsitem" | "argument_reporter_boolean" => {
                         format!("(if {} {{ 1.0_f64 }} else {{ 0.0_f64 }})", self.emit_bool(t_idx, target, input, arg_map))
                     }
-                    _ => format!("({}).to_num()", self.emit_val(t_idx, target, input, arg_map)),
+                    "operator_join" | "operator_letter_of" => {
+                        format!("({}).to_num()", self.emit_val(t_idx, target, input, arg_map))
+                    }
+                    _ => "0.0_f64".to_string(),
                 }
             }
             _ => "0.0_f64".to_string(),

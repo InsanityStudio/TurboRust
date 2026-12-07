@@ -16,6 +16,18 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    let builder = std::thread::Builder::new()
+        .name("turborust-aot".to_string())
+        .stack_size(64 * 1024 * 1024);
+    let handle = builder
+        .spawn(run_cli)
+        .expect("Failed to spawn compiler thread");
+    if let Err(e) = handle.join() {
+        std::panic::resume_unwind(e);
+    }
+}
+
+fn run_cli() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 || args[1] == "-h" || args[1] == "--help" {
         eprintln!(
