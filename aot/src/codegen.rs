@@ -66,6 +66,9 @@ impl<'a> Codegen<'a> {
         self.line("pub start_time: std::time::Instant,");
         self.line("pub stopped: bool,");
         self.line("pub forever_limit: u64,");
+        self.line("pub mouse_x: f64,");
+        self.line("pub mouse_y: f64,");
+        self.line("pub mouse_down: bool,");
         for v in self.analyzed.vars.values() {
             let ty = match v.ty {
                 VarType::F64 => "f64",
@@ -114,6 +117,9 @@ impl<'a> Codegen<'a> {
         self.line("start_time: std::time::Instant::now(),");
         self.line("stopped: false,");
         self.line("forever_limit: 1,");
+        self.line("mouse_x: 0.0,");
+        self.line("mouse_y: 0.0,");
+        self.line("mouse_down: false,");
         for v in self.analyzed.vars.values() {
             let init_expr = match v.ty {
                 VarType::F64 => fmt_f64(json_to_f64(&v.init)),
@@ -391,7 +397,9 @@ fn run_main() {
     let args: Vec<String> = std::env::args().collect();
     let mut bench_ticks: u64 = 1;
     let mut print_vars = false;
+    let mut verbose_ticks = false;
     let mut dump_ppm: Option<String> = None;
+    let mut click_xy: Option<(f64, f64)> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -404,24 +412,54 @@ fn run_main() {
                 dump_ppm = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--click" if i + 1 < args.len() => {
+                if let Some((xs, ys)) = args[i + 1].split_once(',') {
+                    if let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) {
+                        click_xy = Some((x, y));
+                    }
+                }
+                i += 2;
+            }
             "--print-vars" => {
                 print_vars = true;
+                i += 1;
+            }
+            "--verbose-ticks" => {
+                verbose_ticks = true;
                 i += 1;
             }
             _ => i += 1,
         }
     }
 
+    let t_load = std::time::Instant::now();
     let mut state = Box::new(ProjectState::new());
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     state.forever_limit = bench_ticks;
     let t_init = std::time::Instant::now();
     state.run_green_flag();
     let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
 
     let t0 = std::time::Instant::now();
-    for _ in 0..bench_ticks {
+    for tick in 0..bench_ticks {
         if state.stopped { break; }
+        if let Some((cx, cy)) = click_xy {
+            if tick == 2 || tick == 3 {
+                state.mouse_x = cx;
+                state.mouse_y = cy;
+                state.mouse_down = true;
+            } else if tick == 4 {
+                state.mouse_down = false;
+            }
+        }
+        let lines_before = state.pen.total_lines_ever;
+        let tt = std::time::Instant::now();
         state.step_frame();
+        if verbose_ticks {
+            let dt = tt.elapsed().as_secs_f64() * 1000.0;
+            let dl = state.pen.total_lines_ever - lines_before;
+            println!("  tick {:>3}: {:>8.3} ms  (+{} pen_lines)", tick + 1, dt, dl);
+        }
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let avg_ms = elapsed_ms / (bench_ticks.max(1) as f64);
@@ -430,14 +468,17 @@ fn run_main() {
     if print_vars {
         state.print_vars();
     }
+    let mut ppm_ms = 0.0;
     if let Some(ref p) = dump_ppm {
+        let tp = std::time::Instant::now();
         if let Err(e) = state.pen.write_ppm(p) {
             eprintln!("Failed to write PPM '{p}': {e}");
         }
+        ppm_ms = tp.elapsed().as_secs_f64() * 1000.0;
     }
     println!(
-        "TURBORUST_AOT_BENCH init_ms={:.3} ticks={} total_ms={:.3} avg_ms={:.3} fps={:.1} pen_lines={}",
-        init_ms, bench_ticks, elapsed_ms, avg_ms, fps, state.pen.total_lines_ever
+        "TURBORUST_AOT_BENCH load_ms={:.3} init_ms={:.3} ticks={} total_ms={:.3} avg_ms={:.3} fps={:.1} pen_lines={} ppm_ms={:.3}",
+        load_ms, init_ms, bench_ticks, elapsed_ms, avg_ms, fps, state.pen.total_lines_ever, ppm_ms
     );
 }
 "#,
@@ -1027,7 +1068,7 @@ fn run_main() {
                                 let idx = self.emit_num(t_idx, target, b.inputs.get("INDEX").unwrap_or(&Sb3Input::Empty), arg_map);
                                 return match l.ty {
                                     ListType::F64 => format!("list_f64_get(&self.{}, {})", l.field_name, idx),
-                                    ListType::Value => format!("list_val_get(&self.{}, {}).to_num()", l.field_name, idx),
+                                    ListType::Value => format!("list_val_get_num(&self.{}, {})", l.field_name, idx),
                                 };
                             }
                         }
@@ -1067,6 +1108,8 @@ fn run_main() {
                     "looks_size" => format!("self.targets[{t_idx}].size"),
                     "looks_costumenumbername" => format!("((self.targets[{t_idx}].costume_idx + 1) as f64)"),
                     "sensing_timer" => "self.start_time.elapsed().as_secs_f64()".to_string(),
+                    "sensing_mousex" => "self.mouse_x".to_string(),
+                    "sensing_mousey" => "self.mouse_y".to_string(),
                     "sensing_dayssince2000" => "scratch_days_since_2000()".to_string(),
                     "sensing_current" => {
                         let m = b.fields.get("CURRENTMENU").map(|f| f.value.as_str()).unwrap_or("second");
@@ -1096,7 +1139,7 @@ fn run_main() {
     ) -> String {
         match input {
             Sb3Input::Number(n) => format!("Value::Num({})", fmt_f64(*n)),
-            Sb3Input::StringLit(s) => format!("Value::Str({s:?}.to_string())"),
+            Sb3Input::StringLit(s) => format!("Value::from_str({s:?})"),
             Sb3Input::VarRef { id, name } => {
                 if let Some(v) = self.analyzed.resolve_var(t_idx, Some(id), name) {
                     match v.ty {
@@ -1113,12 +1156,12 @@ fn run_main() {
                 };
                 match b.opcode.as_str() {
                     "operator_join" => format!(
-                        "Value::Str(scratch_join({}, &({})))",
+                        "Value::from_string(scratch_join({}, &({})))",
                         self.emit_str(t_idx, target, b.inputs.get("STRING1").unwrap_or(&Sb3Input::Empty), arg_map),
                         self.emit_str(t_idx, target, b.inputs.get("STRING2").unwrap_or(&Sb3Input::Empty), arg_map),
                     ),
                     "operator_letter_of" => format!(
-                        "Value::Str(scratch_letter_of(&({}), {}))",
+                        "Value::from_string(scratch_letter_of(&({}), {}))",
                         self.emit_str(t_idx, target, b.inputs.get("STRING").unwrap_or(&Sb3Input::Empty), arg_map),
                         self.emit_num(t_idx, target, b.inputs.get("LETTER").unwrap_or(&Sb3Input::Empty), arg_map),
                     ),
@@ -1132,7 +1175,7 @@ fn run_main() {
                                 };
                             }
                         }
-                        "Value::Str(String::new())".to_string()
+                        "Value::empty_str()".to_string()
                     }
                     "argument_reporter_string_number" | "argument_reporter_boolean" => {
                         if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
@@ -1150,7 +1193,7 @@ fn run_main() {
                     _ => format!("Value::Num({})", self.emit_num(t_idx, target, input, arg_map)),
                 }
             }
-            _ => "Value::Str(String::new())".to_string(),
+            _ => "Value::empty_str()".to_string(),
         }
     }
 
@@ -1276,6 +1319,7 @@ fn run_main() {
                         }
                         "false".to_string()
                     }
+                    "sensing_mousedown" => "self.mouse_down".to_string(),
                     "argument_reporter_boolean" | "argument_reporter_string_number" => {
                         if let Some(name) = b.fields.get("VALUE").map(|f| f.value.as_str()) {
                             if let Some(pname) = arg_map.get(name) {
@@ -1359,7 +1403,7 @@ fn json_to_value_expr(v: &JsonValue) -> String {
     match v {
         JsonValue::Num(n) => format!("Value::Num({})", fmt_f64(*n)),
         JsonValue::Bool(b) => format!("Value::Bool({b})"),
-        JsonValue::Str(s) => format!("Value::Str({s:?}.to_string())"),
+        JsonValue::Str(s) => format!("Value::from_str({s:?})"),
         _ => "Value::Num(0.0)".to_string(),
     }
 }

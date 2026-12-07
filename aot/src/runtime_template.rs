@@ -7,8 +7,9 @@ pub const RUNTIME_RS: &str = r#"// =============================================
 #[derive(Debug, Clone)]
 pub enum Value {
     Num(f64),
-    Str(String),
     Bool(bool),
+    InlineStr { len: u8, buf: [u8; 15] },
+    HeapStr(std::rc::Rc<str>),
 }
 
 impl Default for Value {
@@ -28,13 +29,96 @@ pub fn is_not_actually_zero(s: &str) -> bool {
     true
 }
 
+#[inline]
+pub fn str_as_strict_num(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let first = t.as_bytes()[0];
+    if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.' | b'I' | b'i' | b'N' | b'n') {
+        return None;
+    }
+    match t.parse::<f64>() {
+        Ok(n) if !n.is_nan() => {
+            if n == 0.0 && is_not_actually_zero(s) {
+                None
+            } else {
+                Some(n)
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn scratch_str_eq_ci(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
+#[inline]
+pub fn scratch_str_cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 impl Value {
+    #[inline]
+    pub const fn empty_str() -> Self {
+        Value::InlineStr { len: 0, buf: [0u8; 15] }
+    }
+
+    #[inline]
+    pub fn from_str(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 15 {
+            let mut buf = [0u8; 15];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Value::InlineStr { len: bytes.len() as u8, buf }
+        } else {
+            Value::HeapStr(std::rc::Rc::from(s))
+        }
+    }
+
+    #[inline]
+    pub fn from_string(s: String) -> Self {
+        if s.len() <= 15 {
+            Self::from_str(&s)
+        } else {
+            Value::HeapStr(std::rc::Rc::from(s))
+        }
+    }
+
+    #[inline]
+    pub fn as_str_opt(&self) -> Option<&str> {
+        match self {
+            Value::InlineStr { len, buf } => {
+                std::str::from_utf8(&buf[..*len as usize]).ok()
+            }
+            Value::HeapStr(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn to_num(&self) -> f64 {
         match self {
             Value::Num(n) => if n.is_nan() { 0.0 } else { *n },
             Value::Bool(b) => if *b { 1.0 } else { 0.0 },
-            Value::Str(s) => {
+            Value::InlineStr { .. } | Value::HeapStr(_) => {
+                let s = self.as_str_opt().unwrap_or("");
                 let t = s.trim();
                 if t.is_empty() {
                     0.0
@@ -51,7 +135,9 @@ impl Value {
     #[inline]
     pub fn to_str(&self) -> String {
         match self {
-            Value::Str(s) => s.clone(),
+            Value::InlineStr { .. } | Value::HeapStr(_) => {
+                self.as_str_opt().unwrap_or("").to_string()
+            }
             Value::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
             Value::Num(n) => {
                 if n.is_nan() {
@@ -72,7 +158,10 @@ impl Value {
         match self {
             Value::Bool(b) => *b,
             Value::Num(n) => *n != 0.0 && !n.is_nan(),
-            Value::Str(s) => !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false")),
+            Value::InlineStr { .. } | Value::HeapStr(_) => {
+                let s = self.as_str_opt().unwrap_or("");
+                !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false"))
+            }
         }
     }
 
@@ -81,24 +170,8 @@ impl Value {
         match self {
             Value::Num(n) => if n.is_nan() { None } else { Some(*n) },
             Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Value::Str(s) => {
-                if s.is_empty() {
-                    return None;
-                }
-                let t = s.trim();
-                if t.is_empty() {
-                    return None;
-                }
-                match t.parse::<f64>() {
-                    Ok(n) if !n.is_nan() => {
-                        if n == 0.0 && is_not_actually_zero(s) {
-                            None
-                        } else {
-                            Some(n)
-                        }
-                    }
-                    _ => None,
-                }
+            Value::InlineStr { .. } | Value::HeapStr(_) => {
+                str_as_strict_num(self.as_str_opt().unwrap_or(""))
             }
         }
     }
@@ -109,10 +182,21 @@ pub fn scratch_eq(a: &Value, b: &Value) -> bool {
     if let (Value::Num(x), Value::Num(y)) = (a, b) {
         return *x == *y;
     }
+    if let (Some(sa), Some(sb)) = (a.as_str_opt(), b.as_str_opt()) {
+        if let (Some(x), Some(y)) = (str_as_strict_num(sa), str_as_strict_num(sb)) {
+            return x == y;
+        }
+        return scratch_str_eq_ci(sa, sb);
+    }
     if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
         return x == y;
     }
-    a.to_str().to_lowercase() == b.to_str().to_lowercase()
+    match (a.as_str_opt(), b.as_str_opt()) {
+        (Some(sa), Some(sb)) => scratch_str_eq_ci(sa, sb),
+        (Some(sa), None) => scratch_str_eq_ci(sa, &b.to_str()),
+        (None, Some(sb)) => scratch_str_eq_ci(&a.to_str(), sb),
+        (None, None) => scratch_str_eq_ci(&a.to_str(), &b.to_str()),
+    }
 }
 
 #[inline]
@@ -120,10 +204,21 @@ pub fn scratch_lt(a: &Value, b: &Value) -> bool {
     if let (Value::Num(x), Value::Num(y)) = (a, b) {
         return *x < *y;
     }
+    if let (Some(sa), Some(sb)) = (a.as_str_opt(), b.as_str_opt()) {
+        if let (Some(x), Some(y)) = (str_as_strict_num(sa), str_as_strict_num(sb)) {
+            return x < y;
+        }
+        return scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Less;
+    }
     if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
         return x < y;
     }
-    a.to_str().to_lowercase() < b.to_str().to_lowercase()
+    match (a.as_str_opt(), b.as_str_opt()) {
+        (Some(sa), Some(sb)) => scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Less,
+        (Some(sa), None) => scratch_str_cmp_ci(sa, &b.to_str()) == std::cmp::Ordering::Less,
+        (None, Some(sb)) => scratch_str_cmp_ci(&a.to_str(), sb) == std::cmp::Ordering::Less,
+        (None, None) => scratch_str_cmp_ci(&a.to_str(), &b.to_str()) == std::cmp::Ordering::Less,
+    }
 }
 
 #[inline]
@@ -131,10 +226,21 @@ pub fn scratch_gt(a: &Value, b: &Value) -> bool {
     if let (Value::Num(x), Value::Num(y)) = (a, b) {
         return *x > *y;
     }
+    if let (Some(sa), Some(sb)) = (a.as_str_opt(), b.as_str_opt()) {
+        if let (Some(x), Some(y)) = (str_as_strict_num(sa), str_as_strict_num(sb)) {
+            return x > y;
+        }
+        return scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Greater;
+    }
     if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
         return x > y;
     }
-    a.to_str().to_lowercase() > b.to_str().to_lowercase()
+    match (a.as_str_opt(), b.as_str_opt()) {
+        (Some(sa), Some(sb)) => scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Greater,
+        (Some(sa), None) => scratch_str_cmp_ci(sa, &b.to_str()) == std::cmp::Ordering::Greater,
+        (None, Some(sb)) => scratch_str_cmp_ci(&a.to_str(), sb) == std::cmp::Ordering::Greater,
+        (None, None) => scratch_str_cmp_ci(&a.to_str(), &b.to_str()) == std::cmp::Ordering::Greater,
+    }
 }
 
 #[inline]
@@ -152,11 +258,30 @@ pub fn scratch_letter_of(s: &str, idx_1based: f64) -> String {
     if i < 1 {
         return String::new();
     }
-    s.chars().nth((i - 1) as usize).map(|c| c.to_string()).unwrap_or_default()
+    let idx = (i - 1) as usize;
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        if idx < bytes.len() {
+            return (bytes[idx] as char).to_string();
+        }
+        return String::new();
+    }
+    s.chars().nth(idx).map(|c| c.to_string()).unwrap_or_default()
 }
 
 #[inline]
 pub fn scratch_contains(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
@@ -270,7 +395,17 @@ pub fn list_val_get(list: &[Value], idx_1based: f64) -> Value {
     if i >= 1 && (i as usize) <= list.len() {
         list[(i - 1) as usize].clone()
     } else {
-        Value::Str(String::new())
+        Value::empty_str()
+    }
+}
+
+#[inline]
+pub fn list_val_get_num(list: &[Value], idx_1based: f64) -> f64 {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() {
+        list[(i - 1) as usize].to_num()
+    } else {
+        0.0
     }
 }
 
@@ -564,10 +699,9 @@ impl<'a> BlobReader<'a> {
                 _ => {
                     let slen = self.read_u32() as usize;
                     let s = std::str::from_utf8(&self.data[self.pos..self.pos + slen])
-                        .unwrap_or("")
-                        .to_string();
+                        .unwrap_or("");
                     self.pos += slen;
-                    out.push(Value::Str(s));
+                    out.push(Value::from_str(s));
                 }
             }
         }
