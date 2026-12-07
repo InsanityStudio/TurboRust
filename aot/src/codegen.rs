@@ -60,6 +60,7 @@ impl<'a> Codegen<'a> {
         self.indent += 1;
         self.line(&format!("pub targets: [TargetState; {}],", self.proj.targets.len().max(1)));
         self.line(&format!("pub active_hats: [bool; {}],", self.analyzed.hats.len().max(1)));
+        self.line("pub pending_broadcasts: Vec<String>,");
         self.line("pub pen: PenBuffer,");
         self.line("pub rng: Rng,");
         self.line("pub start_time: std::time::Instant,");
@@ -107,6 +108,7 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("],");
         self.line(&format!("active_hats: [false; {}],", self.analyzed.hats.len().max(1)));
+        self.line("pending_broadcasts: Vec::new(),");
         self.line("pen: PenBuffer::new(),");
         self.line("rng: Rng::new(),");
         self.line("start_time: std::time::Instant::now(),");
@@ -202,7 +204,18 @@ impl<'a> Codegen<'a> {
             hat_forever_body.push(found_body);
         }
 
-        // 3. Emit broadcast dispatcher
+        // 3. Emit broadcast dispatchers (sync for broadcast-and-wait, queued per-frame for async broadcast)
+        self.line("pub fn broadcast_async(&mut self, msg: &str) {");
+        self.indent += 1;
+        self.line("let lower = msg.to_lowercase();");
+        self.line("if !self.pending_broadcasts.iter().any(|m| m == &lower) {");
+        self.indent += 1;
+        self.line("self.pending_broadcasts.push(lower);");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}\n");
+
         self.line("pub fn broadcast(&mut self, msg: &str) {");
         self.indent += 1;
         self.line("match msg.to_lowercase().as_str() {");
@@ -210,7 +223,7 @@ impl<'a> Codegen<'a> {
         for (msg, hat_indices) in &self.analyzed.broadcasts {
             let mut calls = String::new();
             for &h_idx in hat_indices {
-                let _ = write!(calls, "self.{}(); ", self.analyzed.hats[h_idx].fn_name);
+                let _ = write!(calls, "if !self.stopped {{ self.{}(); }} ", self.analyzed.hats[h_idx].fn_name);
                 if hat_forever_block[h_idx].is_some() {
                     let _ = write!(calls, "self.active_hats[{h_idx}] = true; ");
                 }
@@ -269,6 +282,12 @@ impl<'a> Codegen<'a> {
 
         self.line("pub fn step_frame(&mut self) {");
         self.indent += 1;
+        self.line("let _pending = std::mem::take(&mut self.pending_broadcasts);");
+        self.line("for _msg in _pending {");
+        self.indent += 1;
+        self.line("if !self.stopped { self.broadcast(&_msg); }");
+        self.indent -= 1;
+        self.line("}");
         for (h_idx, h) in self.analyzed.hats.iter().enumerate() {
             if hat_forever_block[h_idx].is_some() {
                 self.line(&format!(
@@ -720,7 +739,16 @@ fn run_main() {
                     }
                 }
             }
-            "event_broadcast" | "event_broadcastandwait" => {
+            "event_broadcast" => {
+                let msg = self.emit_str(
+                    t_idx,
+                    target,
+                    block.inputs.get("BROADCAST_INPUT").unwrap_or(&Sb3Input::Empty),
+                    arg_map,
+                );
+                self.line(&format!("self.broadcast_async(&({msg}));"));
+            }
+            "event_broadcastandwait" => {
                 let msg = self.emit_str(
                     t_idx,
                     target,

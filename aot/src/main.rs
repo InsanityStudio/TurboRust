@@ -225,6 +225,8 @@ mod tests {
         );
 
         let run = Command::new(&bin_path)
+            .arg("--bench-ticks")
+            .arg("5")
             .arg("--print-vars")
             .output()
             .expect("run native bin");
@@ -345,4 +347,45 @@ mod tests {
         assert!(stdout.contains("VAR ok=1"), "stdout:\n{stdout}");
         assert!(stdout.contains("VAR m=13"), "stdout:\n{stdout}");
     }
+
+    #[test]
+    fn aot_queues_async_broadcast_across_frames_without_stack_overflow() {
+        let project_json = r#"{
+          "targets": [
+            {
+              "isStage": true,
+              "name": "Stage",
+              "variables": { "v_frames": ["frames", 0] },
+              "lists": {},
+              "blocks": {
+                "flag": { "opcode": "event_whenflagclicked", "next": "b0", "parent": null, "topLevel": true, "inputs": {}, "fields": {} },
+                "b0": {
+                  "opcode": "event_broadcast", "next": null, "parent": "flag",
+                  "inputs": { "BROADCAST_INPUT": [1, [11, "tick", "tick_id"]] },
+                  "fields": {}
+                },
+                "recv": {
+                  "opcode": "event_whenbroadcastreceived", "next": "inc", "parent": null, "topLevel": true,
+                  "inputs": {},
+                  "fields": { "BROADCAST_OPTION": ["tick", "tick_id"] }
+                },
+                "inc": {
+                  "opcode": "data_changevariableby", "next": "b1", "parent": "recv",
+                  "inputs": { "VALUE": [1, [4, "1"]] },
+                  "fields": { "VARIABLE": ["frames", "v_frames"] }
+                },
+                "b1": {
+                  "opcode": "event_broadcast", "next": null, "parent": "inc",
+                  "inputs": { "BROADCAST_INPUT": [1, [11, "tick", "tick_id"]] },
+                  "fields": {}
+                }
+              }
+            }
+          ]
+        }"#;
+
+        let stdout = compile_and_run_json(project_json);
+        assert!(stdout.contains("VAR frames=5"), "stdout:\n{stdout}");
+    }
 }
+
