@@ -60,6 +60,7 @@ impl<'a> Codegen<'a> {
         self.indent += 1;
         self.line(&format!("pub targets: [TargetState; {}],", self.proj.targets.len().max(1)));
         self.line(&format!("pub active_hats: [bool; {}],", self.analyzed.hats.len().max(1)));
+        self.line(&format!("pub active_procs: [bool; {}],", self.analyzed.procs.len().max(1)));
         self.line("pub pending_broadcasts: Vec<String>,");
         self.line("pub pen: PenBuffer,");
         self.line("pub rng: Rng,");
@@ -112,6 +113,7 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("],");
         self.line(&format!("active_hats: [false; {}],", self.analyzed.hats.len().max(1)));
+        self.line(&format!("active_procs: [false; {}],", self.analyzed.procs.len().max(1)));
         self.line("pending_broadcasts: Vec::new(),");
         self.line("pen: PenBuffer::new(),");
         self.line("rng: Rng::new(),");
@@ -299,9 +301,36 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("}\n");
 
-        // 4. Emit every custom procedure
+        // 4. Pre-scan 0-arg non-warp procedures with a top-level `control_forever` loop
+        //    so main-loop procedures like Minecraft's proc_7 step cooperatively once per frame!
+        let mut proc_forever: Vec<Option<(&'a str, Option<&'a str>)>> =
+            Vec::with_capacity(self.analyzed.procs.len());
         for p in &self.analyzed.procs {
-            self.emit_proc(p);
+            let mut found = None;
+            if !p.warp && p.arg_names.is_empty() {
+                let target = &self.proj.targets[p.target_idx];
+                let mut cur = p.body_first_block.as_deref();
+                let mut guard = 0usize;
+                while let Some(bid) = cur {
+                    guard += 1;
+                    if guard > 10_000 { break; }
+                    let Some(b) = target.blocks.get(bid) else { break; };
+                    if b.opcode == "control_forever" {
+                        let body = match b.inputs.get("SUBSTACK") {
+                            Some(Sb3Input::BlockRef(sub)) => Some(sub.as_str()),
+                            _ => None,
+                        };
+                        found = Some((b.id.as_str(), body));
+                        break;
+                    }
+                    cur = b.next.as_deref();
+                }
+            }
+            proc_forever.push(found);
+        }
+
+        for (p_idx, p) in self.analyzed.procs.iter().enumerate() {
+            self.emit_proc(p_idx, p, proc_forever[p_idx]);
         }
 
         // 5. Emit every hat script (_init + optional _tick for cooperative forever/while loops)
@@ -393,6 +422,14 @@ impl<'a> Codegen<'a> {
                 self.line(&format!(
                     "if !self.stopped && self.active_hats[{h_idx}] {{ self.{}_tick(); }}",
                     h.fn_name
+                ));
+            }
+        }
+        for (p_idx, p) in self.analyzed.procs.iter().enumerate() {
+            if proc_forever[p_idx].is_some() {
+                self.line(&format!(
+                    "if !self.stopped && self.active_procs[{p_idx}] {{ self.{}_tick(); }}",
+                    p.fn_name
                 ));
             }
         }
@@ -612,7 +649,7 @@ fn run_main() {
         );
     }
 
-    fn emit_proc(&mut self, p: &'a ProcInfo) {
+    fn emit_proc(&mut self, p_idx: usize, p: &'a ProcInfo, forever_split: Option<(&'a str, Option<&'a str>)>) {
         let mut params = Vec::with_capacity(p.arg_names.len());
         let mut arg_map = BTreeMap::new();
         for (i, name) in p.arg_names.iter().enumerate() {
@@ -632,9 +669,24 @@ fn run_main() {
         };
         self.line(&sig);
         self.indent += 1;
-        self.emit_chain(p.target_idx, p.body_first_block.as_deref(), &arg_map);
-        self.indent -= 1;
-        self.line("}\n");
+        if let Some((stop_id, body_id)) = forever_split {
+            self.emit_chain_until(p.target_idx, p.body_first_block.as_deref(), Some(stop_id), &arg_map);
+            self.line(&format!("self.active_procs[{p_idx}] = true;"));
+            self.indent -= 1;
+            self.line("}\n");
+
+            self.line(&format!("pub fn {}_tick(&mut self) {{ // {} (forever)", p.fn_name, sanitize_comment(&p.proccode)));
+            self.indent += 1;
+            if let Some(bid) = body_id {
+                self.emit_chain(p.target_idx, Some(bid), &arg_map);
+            }
+            self.indent -= 1;
+            self.line("}\n");
+        } else {
+            self.emit_chain(p.target_idx, p.body_first_block.as_deref(), &arg_map);
+            self.indent -= 1;
+            self.line("}\n");
+        }
     }
 
     fn emit_chain(
@@ -846,14 +898,15 @@ fn run_main() {
                 self.line("}");
             }
             "control_forever" => {
-                self.line("for _ in 0..self.forever_limit {");
+                let bid_label = &block.id;
+                self.line("{ let mut _fg: u64 = 0; let _ft = std::time::Instant::now(); while !self.stopped {");
                 self.indent += 1;
-                self.line("if self.stopped { break; }");
+                self.line(&format!("_fg += 1; if (_fg & 65535) == 0 && _ft.elapsed().as_secs() >= 2 {{ eprintln!(\"[AOT] Loop guard broke forever {} after {{}} iters (pen_lines={{}})\", _fg, self.pen.total_lines_ever); break; }}", escape_fmt(bid_label)));
                 if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
                     self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
                 }
                 self.indent -= 1;
-                self.line("}");
+                self.line("} }");
             }
             "control_repeat_until" => {
                 let cond = self.emit_bool(
