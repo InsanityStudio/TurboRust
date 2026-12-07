@@ -44,6 +44,13 @@ pub fn compile_scratch_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u
     jit::compile_ir_to_wasm(ir, f64_consts).map_err(|e| JsValue::from_str(&e))
 }
 
+/// Compile a multi-procedure sprite IR bundle into ONE shared WebAssembly 1.0 `.wasm` module
+/// so procedures call each other via native WASM `call` instructions with zero JS crossings.
+#[wasm_bindgen]
+pub fn compile_multi_scratch_ir_to_wasm(bundle: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, JsValue> {
+    jit::compile_multi_ir_to_wasm(bundle, f64_consts).map_err(|e| JsValue::from_str(&e))
+}
+
 /// Fast non-cryptographic FxHash-style hasher for short Scratch list IDs.
 #[derive(Default)]
 struct FastStrHasher(u64);
@@ -1525,5 +1532,34 @@ mod tests {
         ];
         let wasm_v8 = jit::compile_ir_to_wasm(&ir_v8, &[1.0]).expect("v8 JIT compile should succeed");
         assert_eq!(&wasm_v8[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn multi_function_wasm_module_with_native_local_calls() {
+        // fn0(p0): var0 = p0 + 1;
+        let fn0: Vec<u8> = vec![
+            1, 1, 0, 0, 0, 0, // 1 param, 1 var, 0 lists, 0 repeat, void, 0 strVars
+            0x02, 0,          // OP_GET_PARAM 0
+            0x01, 0, 0,       // OP_CONST 0 (1.0)
+            0x10,             // OP_ADD
+            0x40, 0,          // OP_SET_VAR 0
+        ];
+        // fn1(): call fn0(5.0) via OP_CALL_LOCAL_FN(0, 1)
+        let fn1: Vec<u8> = vec![
+            0, 1, 0, 0, 0, 0, // 0 params, 1 var, 0 lists, 0 repeat, void, 0 strVars
+            0x01, 1, 0,       // OP_CONST 1 (5.0)
+            0xAF, 0, 0, 1,    // OP_CALL_LOCAL_FN fn_idx=0, argc=1
+        ];
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(&2u16.to_le_bytes());
+        bundle.extend_from_slice(&(fn0.len() as u32).to_le_bytes());
+        bundle.extend_from_slice(&fn0);
+        bundle.extend_from_slice(&(fn1.len() as u32).to_le_bytes());
+        bundle.extend_from_slice(&fn1);
+
+        let wasm = jit::compile_multi_ir_to_wasm(&bundle, &[1.0, 5.0])
+            .expect("multi-fn WASM compile should succeed");
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+        assert!(wasm.len() > 100);
     }
 }

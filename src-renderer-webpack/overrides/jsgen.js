@@ -915,19 +915,19 @@ class JSGenerator {
             this.source += `${PEN_EXT}._changePenShadeBy(${this.descendInput(node.shade)}, target);\n`;
             break;
         case StackOpcode.PEN_COLOR_HUE_SET_LEGACY:
-            this.source += `${PEN_EXT}._setPenHueToNumber(${this.descendInput(node.hue)}, target);\n`;
+            this.source += `{ const _ps = ${PEN_STATE}; if (_ps) _ps._trLastRgbValid = false; ${PEN_EXT}._setPenHueToNumber(${this.descendInput(node.hue)}, target); }\n`;
             break;
         case StackOpcode.PEN_COLOR_SHADE_SET_LEGACY:
-            this.source += `${PEN_EXT}._setPenShadeToNumber(${this.descendInput(node.shade)}, target);\n`;
+            this.source += `{ const _ps = ${PEN_STATE}; if (_ps) _ps._trLastRgbValid = false; ${PEN_EXT}._setPenShadeToNumber(${this.descendInput(node.shade)}, target); }\n`;
             break;
         case StackOpcode.PEN_COLOR_SET:
-            this.source += `${PEN_EXT}._setPenColorToColor(${this.descendInput(node.color)}, target);\n`;
+            this.source += `fastPenSetColor(target, ${this.descendInput(node.color)});\n`;
             break;
         case StackOpcode.PEN_COLOR_PARAM_SET:
-            this.source += `${PEN_EXT}._setOrChangeColorParam(${this.descendInput(node.param)}, ${this.descendInput(node.value)}, ${PEN_STATE}, false);\n`;
+            this.source += `{ const _ps = ${PEN_STATE}; if (_ps) _ps._trLastRgbValid = false; ${PEN_EXT}._setOrChangeColorParam(${this.descendInput(node.param)}, ${this.descendInput(node.value)}, _ps, false); }\n`;
             break;
         case StackOpcode.PEN_SIZE_SET:
-            this.source += `${PEN_EXT}._setPenSizeTo(${this.descendInput(node.size)}, target);\n`;
+            this.source += `fastPenSetSize(target, ${this.descendInput(node.size)});\n`;
             break;
         case StackOpcode.PEN_STAMP:
             this.source += `${PEN_EXT}._stamp(target);\n`;

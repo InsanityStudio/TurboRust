@@ -507,6 +507,67 @@ runtimeFunctions.fastPenSetXY = `const fastPenSetXY = (t, nx, ny) => {
   t.setXY(nx, ny);
 }`;
 
+runtimeFunctions.fastPenSetColor = `const fastPenSetColor = (t, col) => {
+  const pen = t.runtime.ext_pen;
+  if (!pen) return;
+  if (typeof col === 'number' && Number.isFinite(col)) {
+    const ps = pen._getPenState(t);
+    if (ps) {
+      const c = col | 0;
+      if (ps._trLastRgb === c && ps._trLastRgbValid) return;
+      const a = (c >>> 24) & 0xFF;
+      const r = (c >>> 16) & 0xFF;
+      const g = (c >>> 8) & 0xFF;
+      const b = c & 0xFF;
+      const rf = r / 255;
+      const gf = g / 255;
+      const bf = b / 255;
+      const af = a === 0 ? 1 : a / 255;
+      const c4 = ps.penAttributes.color4f;
+      c4[0] = rf;
+      c4[1] = gf;
+      c4[2] = bf;
+      c4[3] = af;
+      const max = rf > gf ? (rf > bf ? rf : bf) : (gf > bf ? gf : bf);
+      const min = rf < gf ? (rf < bf ? rf : bf) : (gf < bf ? gf : bf);
+      const d = max - min;
+      let h = 0;
+      if (d !== 0) {
+        if (max === rf) h = ((gf - bf) / d + (gf < bf ? 6 : 0)) / 6;
+        else if (max === gf) h = ((bf - rf) / d + 2) / 6;
+        else h = ((rf - gf) / d + 4) / 6;
+      }
+      const cv = ps.colorVars;
+      if (cv) {
+        cv.color = h * 100;
+        cv.saturation = max === 0 ? 0 : (d / max) * 100;
+        cv.brightness = max * 100;
+        cv.transparency = (1 - af) * 100;
+      }
+      ps._trLastRgb = c;
+      ps._trLastRgbValid = true;
+      return;
+    }
+  }
+  const ps2 = pen._getPenState ? pen._getPenState(t) : null;
+  if (ps2) ps2._trLastRgbValid = false;
+  pen._setPenColorToColor(col, t);
+}`;
+
+runtimeFunctions.fastPenSetSize = `const fastPenSetSize = (t, sz) => {
+  const pen = t.runtime.ext_pen;
+  if (!pen) return;
+  const ps = pen._getPenState(t);
+  if (ps) {
+    let d = +sz;
+    if (d !== d || d < 1) d = 1;
+    else if (d > 1200) d = 1200;
+    ps.penAttributes.diameter = d;
+    return;
+  }
+  pen._setPenSizeTo(sz, t);
+}`;
+
 /**
  * Delete a value from a list.
  * @param {import('../engine/variable')} list The list.

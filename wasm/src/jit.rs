@@ -151,6 +151,8 @@ const OP_VLIST_INDEX_OF_NUM: u8 = 0xAB;
 const OP_VLIST_INDEX_OF_STR: u8 = 0xAC;
 const OP_VLIST_CONTAINS_NUM: u8 = 0xAD;
 const OP_VLIST_CONTAINS_STR: u8 = 0xAE;
+// v10 Native intra-module WASM-to-WASM procedure call (zero JS crossing!)
+const OP_CALL_LOCAL_FN: u8 = 0xAF;
 
 // --- WASM Binary Constants ---
 const VAL_I32: u8 = 0x7F;
@@ -370,9 +372,23 @@ fn emit_flush_vars(code: &mut Vec<u8>, vars_ptr_local: u32, var_base_local: u32,
     }
 }
 
-/// Compile a TurboRust numeric IR bytecode stream + constant pool into a valid
-/// WebAssembly 1.0 binary module.
-pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, String> {
+const NUM_HOST_IMPORTS: u32 = 100;
+
+fn emit_load_vars(code: &mut Vec<u8>, vars_ptr_local: u32, var_base_local: u32, num_vars: u32) {
+    for i in 0..num_vars {
+        emit_local_get(code, vars_ptr_local);
+        emit_f64_load(code, i * 8);
+        emit_local_set(code, var_base_local + i);
+    }
+}
+
+/// Compile a single procedure's IR stream into a WASM Code-section function body.
+/// Supports `OP_CALL_LOCAL_FN` when `local_fn_sigs` is non-empty (multi-function sprite modules).
+fn compile_fn_body(
+    ir: &[u8],
+    f64_consts: &[f64],
+    local_fn_sigs: &[(u32, bool)],
+) -> Result<(u32, bool, Vec<u8>), String> {
     if ir.len() < 6 {
         return Err("IR stream too short (missing 6-byte header)".to_string());
     }
@@ -386,19 +402,9 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
         return Err("IR header counts exceed JIT limits".to_string());
     }
 
-    // Local layout:
-    // Parameters:
-    //   0: vars_ptr (i32)
-    //   1: lists_ptr (i32)
-    //   2 .. 2 + num_params - 1: proc args (f64)
-    // Non-param locals:
-    //   f64 group:
-    //     var_base .. var_base + num_vars - 1: cached Scratch variables (f64)
-    //     tmp_f64_a, tmp_f64_b, tmp_ret (3 f64 scratch temps)
-    //   i32 group:
-    //     list_base .. list_base + num_lists*2 - 1: (ptr, len) pairs per list (i32)
-    //     repeat_base .. repeat_base + num_repeat_slots*2 - 1: (ctr, limit) pairs (i32)
-    //     tmp_i32_idx (1 i32 scratch temp)
+    let has_local_calls = !local_fn_sigs.is_empty();
+    let call_arg_slots = if has_local_calls { 32u32 } else { 0u32 };
+
     let vars_ptr_local = 0u32;
     let lists_ptr_local = 1u32;
     let param_base_local = 2u32;
@@ -407,9 +413,10 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     let tmp_f64_a = var_base_local + num_vars;
     let tmp_f64_b = tmp_f64_a + 1;
     let tmp_ret = tmp_f64_b + 1;
-    let total_f64_locals = num_vars + 3;
+    let call_arg_base = tmp_ret + 1;
+    let total_f64_locals = num_vars + 3 + call_arg_slots;
 
-    let list_base_local = tmp_ret + 1;
+    let list_base_local = call_arg_base + call_arg_slots;
     let repeat_base_local = list_base_local + num_lists * 2;
     let tmp_i32_idx = repeat_base_local + num_repeat_slots * 2;
     let while_ctr_local = tmp_i32_idx + 1;
@@ -1292,6 +1299,41 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
                 emit_local_get(&mut body, tmp_i32_idx);
                 emit_call(&mut body, FN_VL_CONT_STR);
             }
+            OP_CALL_LOCAL_FN => {
+                if pc + 2 >= ir.len() {
+                    return Err("Truncated OP_CALL_LOCAL_FN".to_string());
+                }
+                let fn_idx = (ir[pc] as u32) | ((ir[pc + 1] as u32) << 8);
+                let argc = ir[pc + 2] as u32;
+                pc += 3;
+                if (fn_idx as usize) >= local_fn_sigs.len() {
+                    return Err("Local function index out of range".to_string());
+                }
+                let (callee_params, callee_has_ret) = local_fn_sigs[fn_idx as usize];
+                if argc != callee_params || argc > call_arg_slots {
+                    return Err("OP_CALL_LOCAL_FN arity mismatch".to_string());
+                }
+                // Pop argc evaluated f64 args into re-entrant call_arg_base scratch locals
+                for j in (0..argc).rev() {
+                    emit_local_set(&mut body, call_arg_base + j);
+                }
+                // Flush cached vars to linear memory before native intra-module call
+                emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+                emit_local_get(&mut body, vars_ptr_local);
+                emit_local_get(&mut body, lists_ptr_local);
+                for j in 0..argc {
+                    emit_local_get(&mut body, call_arg_base + j);
+                }
+                emit_call(&mut body, NUM_HOST_IMPORTS + fn_idx);
+                if callee_has_ret {
+                    body.push(0x1A); // drop unused return value
+                }
+                // Reload cached vars and list metadata after callee returns
+                emit_load_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+                for li in 0..num_lists {
+                    emit_reload_list_meta(&mut body, lists_ptr_local, list_base_local, li);
+                }
+            }
             OP_RETURN_VOID => {
                 emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
                 if has_return {
@@ -1324,9 +1366,13 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
         emit_f64_const(&mut body, 0.0);
     }
     body.push(0x0B); // end function
+    Ok((num_params, has_return, body))
+}
 
+fn assemble_wasm_module(fns: &[(u32, bool, Vec<u8>)], export_names: &[String]) -> Vec<u8> {
+    let total_body: usize = fns.iter().map(|(_, _, b)| b.len()).sum();
     // --- Assemble WASM 1.0 Module ---
-    let mut module = Vec::with_capacity(body.len() + 512);
+    let mut module = Vec::with_capacity(total_body + 1024);
     // Magic + Version 1
     module.extend_from_slice(&[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
 
@@ -1352,7 +1398,9 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     //  17: (f64) -> (i32)                  [n2s]
     //  18: (i32, f64, i32) -> ()           [lsetstr]
     let mut type_sec = Vec::new();
-    write_uleb(&mut type_sec, 21);
+    let base_types = 21u32;
+    let extra_types = if fns.len() > 1 { (fns.len() - 1) as u32 } else { 0u32 };
+    write_uleb(&mut type_sec, base_types + extra_types);
     // 0: (f64) -> (f64)
     type_sec.extend_from_slice(&[0x60, 1, VAL_F64, 1, VAL_F64]);
     // 1: (f64, f64, i32) -> (f64)
@@ -1367,15 +1415,16 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     type_sec.extend_from_slice(&[0x60, 2, VAL_I32, VAL_F64, 1, VAL_F64]);
     // 6: (i32, f64) -> (i32)
     type_sec.extend_from_slice(&[0x60, 2, VAL_I32, VAL_F64, 1, VAL_I32]);
-    // 7: run(i32, i32, f64 * num_params) -> (void | f64)
+    // 7: fn0(i32, i32, f64 * num_params) -> (void | f64)
+    let (fn0_params, fn0_ret, _) = &fns[0];
     type_sec.push(0x60);
-    write_uleb(&mut type_sec, 2 + num_params);
+    write_uleb(&mut type_sec, 2 + *fn0_params);
     type_sec.push(VAL_I32);
     type_sec.push(VAL_I32);
-    for _ in 0..num_params {
+    for _ in 0..*fn0_params {
         type_sec.push(VAL_F64);
     }
-    if has_return {
+    if *fn0_ret {
         type_sec.extend_from_slice(&[1, VAL_F64]);
     } else {
         type_sec.push(0);
@@ -1406,6 +1455,21 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     type_sec.extend_from_slice(&[0x60, 2, VAL_F64, VAL_F64, 1, VAL_I32]);
     // 20: (i32, i32) -> (f64) [sofvarn]
     type_sec.extend_from_slice(&[0x60, 2, VAL_I32, VAL_I32, 1, VAL_F64]);
+    // 21..: fn1..fn{N-1} signatures
+    for (p_cnt, has_r, _) in fns.iter().skip(1) {
+        type_sec.push(0x60);
+        write_uleb(&mut type_sec, 2 + *p_cnt);
+        type_sec.push(VAL_I32);
+        type_sec.push(VAL_I32);
+        for _ in 0..*p_cnt {
+            type_sec.push(VAL_F64);
+        }
+        if *has_r {
+            type_sec.extend_from_slice(&[1, VAL_F64]);
+        } else {
+            type_sec.push(0);
+        }
+    }
     write_section(&mut module, 1, &type_sec);
 
     // Section 2: Import Section (1 memory + 88 host functions)
@@ -1536,26 +1600,80 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     }
     write_section(&mut module, 2, &import_sec);
 
-    // Section 3: Function Section (1 defined function: run -> type 7)
+    // Section 3: Function Section
     let mut func_sec = Vec::new();
-    write_uleb(&mut func_sec, 1);
-    write_uleb(&mut func_sec, 7);
+    write_uleb(&mut func_sec, fns.len() as u32);
+    for i in 0..fns.len() {
+        let type_idx = if i == 0 { 7u32 } else { base_types + (i as u32) - 1 };
+        write_uleb(&mut func_sec, type_idx);
+    }
     write_section(&mut module, 3, &func_sec);
 
-    // Section 7: Export Section ("run" -> func index 17)
+    // Section 7: Export Section
     let mut export_sec = Vec::new();
-    write_uleb(&mut export_sec, 1);
-    write_str(&mut export_sec, "run");
-    export_sec.push(0x00); // func
-    write_uleb(&mut export_sec, imports.len() as u32);
+    write_uleb(&mut export_sec, export_names.len() as u32);
+    for (i, name) in export_names.iter().enumerate() {
+        write_str(&mut export_sec, name);
+        export_sec.push(0x00); // func
+        write_uleb(&mut export_sec, NUM_HOST_IMPORTS + (i as u32));
+    }
     write_section(&mut module, 7, &export_sec);
 
-    // Section 10: Code Section (1 body)
+    // Section 10: Code Section
     let mut code_sec = Vec::new();
-    write_uleb(&mut code_sec, 1);
-    write_uleb(&mut code_sec, body.len() as u32);
-    code_sec.extend_from_slice(&body);
+    write_uleb(&mut code_sec, fns.len() as u32);
+    for (_, _, body) in fns {
+        write_uleb(&mut code_sec, body.len() as u32);
+        code_sec.extend_from_slice(body);
+    }
     write_section(&mut module, 10, &code_sec);
 
-    Ok(module)
+    module
+}
+
+/// Compile a single TurboRust numeric IR bytecode stream + constant pool into a valid
+/// WebAssembly 1.0 binary module exporting `"run"`.
+pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, String> {
+    let compiled = compile_fn_body(ir, f64_consts, &[])?;
+    Ok(assemble_wasm_module(&[compiled], &["run".to_string()]))
+}
+
+/// Compile a multi-procedure sprite IR bundle into ONE shared WebAssembly 1.0 module
+/// exporting `"f0"`, `"f1"`, ... so procedures call each other via native WASM `call`
+/// instructions with zero JS crossings.
+///
+/// Bundle layout: `[num_fns: u16 LE]`, followed by `num_fns` chunks of `[ir_len: u32 LE][ir bytes]`.
+pub fn compile_multi_ir_to_wasm(bundle: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, String> {
+    if bundle.len() < 2 {
+        return Err("Multi-IR bundle too short".to_string());
+    }
+    let num_fns = u16::from_le_bytes([bundle[0], bundle[1]]) as usize;
+    if num_fns == 0 || num_fns > 512 {
+        return Err("Invalid function count in multi-IR bundle".to_string());
+    }
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(num_fns);
+    let mut sigs: Vec<(u32, bool)> = Vec::with_capacity(num_fns);
+    let mut pos = 2usize;
+    for _ in 0..num_fns {
+        if pos + 4 > bundle.len() {
+            return Err("Truncated multi-IR function length".to_string());
+        }
+        let len = u32::from_le_bytes([bundle[pos], bundle[pos + 1], bundle[pos + 2], bundle[pos + 3]]) as usize;
+        pos += 4;
+        if pos + len > bundle.len() || len < 6 {
+            return Err("Truncated multi-IR function body".to_string());
+        }
+        let ir = &bundle[pos..pos + len];
+        pos += len;
+        sigs.push((ir[0] as u32, ir[4] != 0));
+        slices.push(ir);
+    }
+
+    let mut compiled_fns = Vec::with_capacity(num_fns);
+    let mut export_names = Vec::with_capacity(num_fns);
+    for (i, ir) in slices.iter().enumerate() {
+        compiled_fns.push(compile_fn_body(ir, f64_consts, &sigs)?);
+        export_names.push(format!("f{i}"));
+    }
+    Ok(assemble_wasm_module(&compiled_fns, &export_names))
 }

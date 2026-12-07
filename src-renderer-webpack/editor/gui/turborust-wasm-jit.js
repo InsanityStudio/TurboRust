@@ -15,6 +15,7 @@
 
 import {
     compile_scratch_ir_to_wasm as compileIrToWasm,
+    compile_multi_scratch_ir_to_wasm as compileMultiIrToWasm,
     fold_numeric_op as rustFoldNumericOp,
     StringPool
 } from '../../../wasm/pkg/turborust_wasm.js';
@@ -174,6 +175,8 @@ const OP_VLIST_INDEX_OF_NUM = 0xAB;
 const OP_VLIST_INDEX_OF_STR = 0xAC;
 const OP_VLIST_CONTAINS_NUM = 0xAD;
 const OP_VLIST_CONTAINS_STR = 0xAE;
+// v10 Native intra-module WASM-to-WASM call
+const OP_CALL_LOCAL_FN = 0xAF;
 
 const LOOKS_EFFECTS = ['color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost'];
 const PEN_PARAMS = ['color', 'saturation', 'brightness', 'transparency'];
@@ -410,17 +413,19 @@ const tryFoldNumericConstant = (input) => {
 };
 
 class IrEncoder {
-    constructor (numParams, hasReturn, strVarKeys, forcedValListKeys = null) {
+    constructor (numParams, hasReturn, strVarKeys, forcedValListKeys = null, sharedTables = null) {
         this.numParams = numParams;
         this.hasReturn = hasReturn;
         this.strVarKeys = strVarKeys || new Set();
         this.forcedValListKeys = forcedValListKeys || null;
+        this.localFnMap = sharedTables ? sharedTables.localFnMap : null;
+        this.localCallCount = 0;
         this.bytes = [0, 0, 0, 0, hasReturn ? 1 : 0, 0];
-        this.consts = [];
-        this.constMap = new Map();
+        this.consts = sharedTables ? sharedTables.consts : [];
+        this.constMap = sharedTables ? sharedTables.constMap : new Map();
         /** @type {Array<{scope: string, id: string, name: string}>} */
-        this.vars = [];
-        this.varMap = new Map();
+        this.vars = sharedTables ? sharedTables.vars : [];
+        this.varMap = sharedTables ? sharedTables.varMap : new Map();
         /** @type {Array<{scope: string, id: string, name: string}>} */
         this.strVars = [];
         this.strVarMap = new Map();
@@ -428,11 +433,11 @@ class IrEncoder {
         this.strConsts = [];
         this.strConstMap = new Map();
         /** @type {Array<string>} */
-        this.keyConsts = [];
-        this.keyConstMap = new Map();
+        this.keyConsts = sharedTables ? sharedTables.keyConsts : [];
+        this.keyConstMap = sharedTables ? sharedTables.keyConstMap : new Map();
         /** @type {Array<{scope: string, id: string, name: string, key: string, mutated: boolean, hasNumeric: boolean, hasStrings: boolean, isValList: boolean, usedFastListOp: boolean}>} */
-        this.lists = [];
-        this.listMap = new Map();
+        this.lists = sharedTables ? sharedTables.lists : [];
+        this.listMap = sharedTables ? sharedTables.listMap : new Map();
         /** @type {Array<string>} */
         this.childProcs = [];
         this.childProcMap = new Map();
@@ -1398,6 +1403,19 @@ class IrEncoder {
                 }
             }
 
+            if (this.localFnMap && this.localFnMap.has(node.variant)) {
+                if (args.length > 32) {
+                    return this.fail('call:args_gt_32');
+                }
+                for (let i = 0; i < args.length; i++) {
+                    if (!this.emitNumber(args[i])) return false;
+                }
+                const fnIdx = this.localFnMap.get(node.variant);
+                this.bytes.push(OP_CALL_LOCAL_FN, fnIdx & 0xFF, (fnIdx >> 8) & 0xFF, args.length);
+                this.localCallCount++;
+                return true;
+            }
+
             if (this.vars.length + args.length > 255) {
                 return this.fail('call:too_many_vars');
             }
@@ -1471,6 +1489,182 @@ class IrEncoder {
     }
 }
 
+const spriteMultiWasmCache = new WeakMap();
+
+/**
+ * Compiles all pure-numeric procedures of a sprite into ONE shared WebAssembly 1.0
+ * module so procedures call each other via native `OP_CALL_LOCAL_FN` (`call $fn_idx`)
+ * with zero JS crossings and zero variable copying.
+ */
+const getSpriteMultiWasmBundle = (irProcedures) => {
+    if (!irProcedures || typeof compileMultiIrToWasm !== 'function') return null;
+    if (spriteMultiWasmCache.has(irProcedures)) {
+        return spriteMultiWasmCache.get(irProcedures);
+    }
+
+    const variants = Object.keys(irProcedures);
+    let eligible = [];
+    for (let i = 0; i < variants.length; i++) {
+        const v = variants[i];
+        const p = irProcedures[v];
+        if (
+            !p || !p.isProcedure || p.yields ||
+            !p.stack || !Array.isArray(p.stack.blocks) || p.stack.blocks.length === 0
+        ) {
+            continue;
+        }
+        const nArgs = Array.isArray(p.arguments) ? p.arguments.length : 0;
+        if (nArgs > 32) continue;
+        if (scanStringVars(p.stack).size > 0) continue;
+        eligible.push(v);
+    }
+
+    if (eligible.length < 2) {
+        spriteMultiWasmCache.set(irProcedures, null);
+        return null;
+    }
+
+    let finalEncoded = null;
+    let finalShared = null;
+    for (let iter = 0; iter < 5 && eligible.length >= 2; iter++) {
+        const localFnMap = new Map();
+        for (let i = 0; i < eligible.length; i++) {
+            localFnMap.set(eligible[i], i);
+        }
+        const shared = {
+            consts: [],
+            constMap: new Map(),
+            vars: [],
+            varMap: new Map(),
+            lists: [],
+            listMap: new Map(),
+            keyConsts: [],
+            keyConstMap: new Map(),
+            localFnMap
+        };
+        const nextEligible = [];
+        const encodedList = [];
+        let changed = false;
+
+        for (let i = 0; i < eligible.length; i++) {
+            const v = eligible[i];
+            const p = irProcedures[v];
+            const nArgs = Array.isArray(p.arguments) ? p.arguments.length : 0;
+            const hasRet = Boolean(p.return);
+            const enc = new IrEncoder(nArgs, hasRet, new Set(), null, shared);
+            enc.irProcedures = irProcedures;
+            enc.inlineVariantSet.add(v);
+            const ok = enc.emitStack(p.stack) &&
+                !enc.failed &&
+                !enc.usesStrings &&
+                enc.strVars.length === 0 &&
+                enc.childProcs.length === 0 &&
+                shared.vars.length <= 246 &&
+                shared.lists.length <= 64 &&
+                !shared.lists.some(l => l.isValList || l.hasStrings);
+            if (ok) {
+                nextEligible.push(v);
+                encodedList.push({
+                    variant: v,
+                    bytes: enc.bytes,
+                    numParams: nArgs,
+                    hasReturn: hasRet,
+                    maxRepeatSlots: enc.maxRepeatSlots,
+                    loopCount: enc.loopCount,
+                    localCallCount: enc.localCallCount
+                });
+            } else {
+                changed = true;
+            }
+        }
+
+        eligible = nextEligible;
+        if (!changed) {
+            finalEncoded = encodedList;
+            finalShared = shared;
+            break;
+        }
+    }
+
+    if (!finalEncoded || finalEncoded.length < 2 || !finalShared) {
+        spriteMultiWasmCache.set(irProcedures, null);
+        return null;
+    }
+    const anyLocalCalls = finalEncoded.some(e => e.localCallCount > 0);
+    if (!anyLocalCalls) {
+        spriteMultiWasmCache.set(irProcedures, null);
+        return null;
+    }
+
+    const totalVars = finalShared.vars.length;
+    const totalLists = finalShared.lists.length;
+    let totalBytes = 2;
+    for (let i = 0; i < finalEncoded.length; i++) {
+        const e = finalEncoded[i];
+        e.bytes[0] = e.numParams;
+        e.bytes[1] = totalVars;
+        e.bytes[2] = totalLists;
+        e.bytes[3] = e.maxRepeatSlots;
+        e.bytes[4] = e.hasReturn ? 1 : 0;
+        e.bytes[5] = 0;
+        totalBytes += 4 + e.bytes.length;
+    }
+
+    const bundle = new Uint8Array(totalBytes);
+    const dv = new DataView(bundle.buffer);
+    dv.setUint16(0, finalEncoded.length, true);
+    let pos = 2;
+    for (let i = 0; i < finalEncoded.length; i++) {
+        const b = finalEncoded[i].bytes;
+        dv.setUint32(pos, b.length, true);
+        pos += 4;
+        bundle.set(b, pos);
+        pos += b.length;
+    }
+
+    let wasmBytes;
+    try {
+        wasmBytes = compileMultiIrToWasm(bundle, new Float64Array(finalShared.consts));
+        fastLists.syncAllViewsAfterJit();
+    } catch (_) {
+        fastLists.syncAllViewsAfterJit();
+        spriteMultiWasmCache.set(irProcedures, null);
+        return null;
+    }
+    if (!wasmBytes || wasmBytes.length < 8) {
+        spriteMultiWasmCache.set(irProcedures, null);
+        return null;
+    }
+
+    let wasmModule;
+    try {
+        wasmModule = new WebAssembly.Module(wasmBytes);
+    } catch (_) {
+        spriteMultiWasmCache.set(irProcedures, null);
+        return null;
+    }
+
+    const fnMap = new Map();
+    for (let i = 0; i < finalEncoded.length; i++) {
+        const e = finalEncoded[i];
+        fnMap.set(e.variant, {
+            exportName: `f${i}`,
+            numParams: e.numParams,
+            loopCount: e.loopCount,
+            localCallCount: e.localCallCount
+        });
+    }
+    const result = {
+        wasmModule,
+        vars: finalShared.vars,
+        lists: finalShared.lists,
+        keyConsts: finalShared.keyConsts,
+        fnMap
+    };
+    spriteMultiWasmCache.set(irProcedures, result);
+    return result;
+};
+
 /**
  * Attempts to JIT-compile a `scratch-vm` `IntermediateScript` procedure into a
  * WebAssembly module using Rust `turborust_wasm`.
@@ -1493,75 +1687,89 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     const numParams = Array.isArray(script.arguments) ? script.arguments.length : 0;
     if (numParams > 32) return null;
 
-    // O(1) pre-filter using Rust `buildTargetIrGraphFast` metadata when available
-    if (targetName && script.procedureCode && globalThis.__trIrGraphByTarget) {
-        const procMap = globalThis.__trIrGraphByTarget.get(targetName);
-        const meta = procMap && procMap.get(script.procedureCode);
-        if (meta && meta.loopCount === 0) {
+    const procLabel = script.procedureCode || script.procedureVariant || 'wasm_proc';
+    let wasmModule = null;
+    let exportName = 'run';
+    let varDescs = null;
+    let strVarDescs = [];
+    let strConstHandles = [];
+    let keyConsts = [];
+    let listDescs = null;
+    let childProcVariants = [];
+    const strPool = null;
+
+    // v1.10: Try sprite-level multi-function WASM module first (native intra-module `call`!)
+    const multiBundle = irProcedures && script.procedureVariant
+        ? getSpriteMultiWasmBundle(irProcedures)
+        : null;
+    const multiEntry = multiBundle && multiBundle.fnMap.get(script.procedureVariant);
+    if (multiEntry && (multiEntry.loopCount > 0 || multiEntry.localCallCount > 0)) {
+        wasmModule = multiBundle.wasmModule;
+        exportName = multiEntry.exportName;
+        varDescs = multiBundle.vars;
+        listDescs = multiBundle.lists;
+        keyConsts = multiBundle.keyConsts;
+    } else {
+        // O(1) pre-filter using Rust `buildTargetIrGraphFast` metadata when available
+        if (targetName && script.procedureCode && globalThis.__trIrGraphByTarget) {
+            const procMap = globalThis.__trIrGraphByTarget.get(targetName);
+            const meta = procMap && procMap.get(script.procedureCode);
+            if (meta && meta.loopCount === 0) {
+                return null;
+            }
+        }
+
+        const hasReturn = Boolean(script.return);
+        const strVarKeys = scanStringVars(script.stack);
+        if (strVarKeys.size > 0) {
             return null;
         }
-    }
 
-    const hasReturn = Boolean(script.return);
-    const strVarKeys = scanStringVars(script.stack);
-    if (strVarKeys.size > 0) {
-        return null;
-    }
-
-    const procLabel = script.procedureCode || script.procedureVariant || 'wasm_proc';
-    const encoder = new IrEncoder(numParams, hasReturn, strVarKeys, null);
-    encoder.irProcedures = irProcedures;
-    if (script.procedureVariant) {
-        encoder.inlineVariantSet.add(script.procedureVariant);
-    }
-    if (!encoder.emitStack(script.stack)) {
-        if (encoder.failReason) {
-            recordJitRejected(procLabel, encoder.failReason);
+        const encoder = new IrEncoder(numParams, hasReturn, strVarKeys, null);
+        encoder.irProcedures = irProcedures;
+        if (script.procedureVariant) {
+            encoder.inlineVariantSet.add(script.procedureVariant);
         }
-        return null;
-    }
-
-    const encoded = encoder.finalize();
-    if (!encoded) {
-        if (encoder.failReason && encoder.failReason !== 'no_loops' && !encoder.failReason.startsWith('v8_faster:')) {
-            recordJitRejected(procLabel, encoder.failReason);
+        if (!encoder.emitStack(script.stack)) {
+            if (encoder.failReason) {
+                recordJitRejected(procLabel, encoder.failReason);
+            }
+            return null;
         }
-        return null;
+
+        const encoded = encoder.finalize();
+        if (!encoded) {
+            if (encoder.failReason && encoder.failReason !== 'no_loops' && !encoder.failReason.startsWith('v8_faster:')) {
+                recordJitRejected(procLabel, encoder.failReason);
+            }
+            return null;
+        }
+
+        let wasmBytes;
+        try {
+            wasmBytes = compileIrToWasm(encoded.ir, encoded.consts);
+            fastLists.syncAllViewsAfterJit();
+        } catch (e) {
+            fastLists.syncAllViewsAfterJit();
+            recordJitRejected(procLabel, `ir_err:${e && e.message ? e.message : 'compile'}`);
+            return null;
+        }
+        if (!wasmBytes || wasmBytes.length < 8) return null;
+
+        try {
+            wasmModule = new WebAssembly.Module(wasmBytes);
+        } catch (e) {
+            recordJitRejected(procLabel, `wasm_mod:${e && e.message ? e.message : 'invalid'}`);
+            return null;
+        }
+
+        varDescs = encoded.vars;
+        strVarDescs = encoded.strVars;
+        keyConsts = encoded.keyConsts;
+        listDescs = encoded.lists;
+        childProcVariants = encoded.childProcs;
     }
 
-    const strPool = encoded.usesStrings ? getStringPool() : null;
-    if (encoded.usesStrings && !strPool) return null;
-
-    let wasmBytes;
-    try {
-        wasmBytes = compileIrToWasm(encoded.ir, encoded.consts);
-        fastLists.syncAllViewsAfterJit();
-    } catch (e) {
-        fastLists.syncAllViewsAfterJit();
-        recordJitRejected(procLabel, `ir_err:${e && e.message ? e.message : 'compile'}`);
-        return null;
-    }
-    if (!wasmBytes || wasmBytes.length < 8) return null;
-
-    let wasmModule;
-    try {
-        wasmModule = new WebAssembly.Module(wasmBytes);
-    } catch (e) {
-        recordJitRejected(procLabel, `wasm_mod:${e && e.message ? e.message : 'invalid'}`);
-        return null;
-    }
-
-    const varDescs = encoded.vars;
-    const strVarDescs = encoded.strVars;
-    const strConstHandles = strPool
-        ? encoded.strConsts.map(s => strPool.intern(s))
-        : [];
-    if (strPool) {
-        fastLists.syncAllViewsAfterJit();
-    }
-    const keyConsts = encoded.keyConsts;
-    const listDescs = encoded.lists;
-    const childProcVariants = encoded.childProcs;
     const nVars = varDescs.length;
     const nStrVars = strVarDescs.length;
     const nLists = listDescs.length;
@@ -2194,7 +2402,8 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         let runWasm;
         try {
             const inst = new WebAssembly.Instance(wasmModule, {env: envImports});
-            runWasm = inst.exports.run;
+            runWasm = inst.exports[exportName];
+            if (typeof runWasm !== 'function') return getJsFn();
         } catch (_) {
             return getJsFn();
         }

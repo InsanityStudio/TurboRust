@@ -728,7 +728,7 @@ export const listFind0 = (list, item) => {
             return lookupJsSearchIndex(list, item);
         }
         list._trJsSearchStreak++;
-        if (list._trJsSearchStreak >= 2 && list._trJsValue.length >= 16) {
+        if (list._trJsSearchStreak >= 6 && list._trJsValue.length >= 16) {
             buildJsSearchIndex(list);
             return lookupJsSearchIndex(list, item);
         }
