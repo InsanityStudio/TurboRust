@@ -469,6 +469,44 @@ runtimeFunctions.listReplace = `const listReplace = (list, idx, value) => global
  */
 runtimeFunctions.listInsert = `const listInsert = (list, idx, value) => globalState.fastLists.listInsert(list, idx, value)`;
 
+runtimeFunctions.fastPenSetXY = `const fastPenSetXY = (t, nx, ny) => {
+  if (!t.visible && !t.isStage && !t.dragging && !t.interpolationData) {
+    if (nx !== nx) nx = 0;
+    if (ny !== ny) ny = 0;
+    const rt = t.runtime;
+    const pen = rt.ext_pen;
+    const ps = pen && pen._penSkinId >= 0 ? pen._getPenState(t) : null;
+    if (ps && ps.penDown) {
+      const fencing = rt.runtimeOptions && rt.runtimeOptions.fencing;
+      const sw = (rt.stageWidth || 480) * 0.5;
+      const sh = (rt.stageHeight || 360) * 0.5;
+      if (!fencing || (nx >= -sw && nx <= sw && ny >= -sh && ny <= sh)) {
+        const skin = rt.renderer && rt.renderer._allSkins && rt.renderer._allSkins[pen._penSkinId];
+        const wp = skin && skin._ensureWasmPenRegion ? skin._ensureWasmPenRegion() : null;
+        if (wp) {
+          const ox = t.x;
+          const oy = t.y;
+          t.x = nx;
+          t.y = ny;
+          const a = ps.penAttributes;
+          const c = a.color4f;
+          const d = a.diameter || 1;
+          const q = skin.renderQuality;
+          if (!wp.pushLine(ox, oy, nx, ny, c[0], c[1], c[2], c[3], d, q)) {
+            skin._flushLines();
+            wp.pushLine(ox, oy, nx, ny, c[0], c[1], c[2], c[3], d, q);
+          }
+          skin.attribute_index = wp.floatLen();
+          skin._silhouetteDirty = true;
+          rt.requestRedraw();
+          return;
+        }
+      }
+    }
+  }
+  t.setXY(nx, ny);
+}`;
+
 /**
  * Delete a value from a list.
  * @param {import('../engine/variable')} list The list.

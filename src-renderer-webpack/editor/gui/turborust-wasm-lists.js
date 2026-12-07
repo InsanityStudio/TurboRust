@@ -197,6 +197,7 @@ export const attachList = (list) => {
     list._trCap = -1;
     list._trMutated = 1;
     list._trNumericEligible = true;
+    list._trDemoteCount = 0;
     list._trJsValue = [];
     list._trWeakRef = null;
     invalidateJsSearchIndex(list);
@@ -227,6 +228,7 @@ export const demoteToJs = (list) => {
     list._trCap = -1;
     list._trF64 = EMPTY_F64;
     list._trMutated = 1;
+    list._trDemoteCount = (list._trDemoteCount || 0) + 1;
     invalidateJsSearchIndex(list);
     return arr;
 };
@@ -434,14 +436,15 @@ export const listAdd = (list, item) => {
 };
 
 export const listDeleteAll = (list) => {
+    const allowNumeric = (list._trDemoteCount || 0) < 2;
     if (list._trLen >= 0) {
         list._trLen = 0;
         list._trMutated = 1;
-        list._trNumericEligible = true;
+        list._trNumericEligible = allowNumeric;
         list._monitorUpToDate = false;
         return;
     }
-    if (store && wasmMemory && list._trHandle >= 0) {
+    if (allowNumeric && store && wasmMemory && list._trHandle >= 0) {
         store.clear_list_by_handle(list._trHandle);
         checkWasmBufferGrowth();
         bindListView(list);
@@ -451,7 +454,7 @@ export const listDeleteAll = (list) => {
         list._trJsValue = null;
         registerActiveWasmList(list);
     } else {
-        list._trNumericEligible = true;
+        list._trNumericEligible = allowNumeric;
         list._trJsValue = [];
     }
     invalidateJsSearchIndex(list);

@@ -9,7 +9,6 @@ const {StackOpcode, InputOpcode, InputType} = require('scratch-vm/src/compiler/e
 const oldCompilerCompatibility = require('scratch-vm/src/compiler/old-compiler-compatibility.js');
 const Sampler = require('scratch-vm/src/engine/tw-sampler.js');
 const {tryCompileProcedureToWasm} = require('../editor/gui/turborust-wasm-jit.js');
-const {recordProcTiming} = require('../editor/gui/turborust-diagnostics.js');
 
 // These imports are used by jsdoc comments but eslint doesn't know that
 /* eslint-disable no-unused-vars */
@@ -864,10 +863,10 @@ class JSGenerator {
             break;
 
         case StackOpcode.MOTION_X_CHANGE:
-            this.source += `target.setXY(target.x + ${this.descendInput(node.dx)}, target.y);\n`;
+            this.source += `fastPenSetXY(target, target.x + ${this.descendInput(node.dx)}, target.y);\n`;
             break;
         case StackOpcode.MOTION_Y_CHANGE:
-            this.source += `target.setXY(target.x, target.y + ${this.descendInput(node.dy)});\n`;
+            this.source += `fastPenSetXY(target, target.x, target.y + ${this.descendInput(node.dy)});\n`;
             break;
         case StackOpcode.MOTION_IF_ON_EDGE_BOUNCE:
             this.source += `runtime.ext_scratch3_motion._ifOnEdgeBounce(target);\n`;
@@ -884,7 +883,7 @@ class JSGenerator {
             this.descendedIntoModulo = false;
             const x = 'x' in node ? this.descendInput(node.x) : 'target.x';
             const y = 'y' in node ? this.descendInput(node.y) : 'target.y';
-            this.source += `target.setXY(${x}, ${y});\n`;
+            this.source += `fastPenSetXY(target, ${x}, ${y});\n`;
             if (this.descendedIntoModulo) {
                 this.source += `if (target.interpolationData) target.interpolationData = null;\n`;
             }
@@ -1324,35 +1323,7 @@ class JSGenerator {
 
         const factory = this.createScriptFactory();
         const fn = jsexecute.scopedEval(factory);
-        let finalFn = wasmWrapper ? wasmWrapper(fn, false) : fn;
-
-        if (
-            !wasmWrapper &&
-            this.script &&
-            this.script.isProcedure &&
-            this.script.isWarp &&
-            !this.script.yields &&
-            !this.debug &&
-            !JSGenerator.testingApparatus
-        ) {
-            const jsProcLabel = this.script.procedureCode || this.script.procedureVariant || 'js_proc';
-            const origFactory = finalFn;
-            finalFn = (thread) => {
-                const inner = origFactory(thread);
-                if (typeof inner !== 'function') return inner;
-                return function turborustTimedJsProc () {
-                    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
-                    const res = inner.apply(this, arguments);
-                    if (t0 > 0) {
-                        const dt = performance.now() - t0;
-                        if (dt >= 0.5) {
-                            recordProcTiming(jsProcLabel, false, dt);
-                        }
-                    }
-                    return res;
-                };
-            };
-        }
+        const finalFn = wasmWrapper ? wasmWrapper(fn, false) : fn;
 
         if (this.debug) {
             log.info(`JS: ${this.target.getName()}: compiled ${this.script.procedureCode || 'script'}`, factory);
