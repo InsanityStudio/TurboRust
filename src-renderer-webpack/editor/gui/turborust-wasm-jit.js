@@ -1524,26 +1524,14 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
         return null;
     }
 
-    let finalEncoded = null;
-    let finalShared = null;
-    for (let iter = 0; iter < 5 && eligible.length >= 2; iter++) {
+    // Stage A: Isolated fixed-point filtering (each candidate gets its own clean tables so
+    // a rejected string/mixed procedure can NEVER poison pure-numeric procedures in the sprite!)
+    for (let iter = 0; iter < 6 && eligible.length >= 2; iter++) {
         const localFnMap = new Map();
         for (let i = 0; i < eligible.length; i++) {
             localFnMap.set(eligible[i], i);
         }
-        const shared = {
-            consts: [],
-            constMap: new Map(),
-            vars: [],
-            varMap: new Map(),
-            lists: [],
-            listMap: new Map(),
-            keyConsts: [],
-            keyConstMap: new Map(),
-            localFnMap
-        };
         const nextEligible = [];
-        const encodedList = [];
         let changed = false;
 
         for (let i = 0; i < eligible.length; i++) {
@@ -1551,7 +1539,18 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
             const p = irProcedures[v];
             const nArgs = Array.isArray(p.arguments) ? p.arguments.length : 0;
             const hasRet = Boolean(p.return);
-            const enc = new IrEncoder(nArgs, hasRet, new Set(), null, shared);
+            const isolated = {
+                consts: [],
+                constMap: new Map(),
+                vars: [],
+                varMap: new Map(),
+                lists: [],
+                listMap: new Map(),
+                keyConsts: [],
+                keyConstMap: new Map(),
+                localFnMap
+            };
+            const enc = new IrEncoder(nArgs, hasRet, new Set(), null, isolated);
             enc.irProcedures = irProcedures;
             enc.inlineVariantSet.add(v);
             const ok = enc.emitStack(p.stack) &&
@@ -1559,39 +1558,67 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
                 !enc.usesStrings &&
                 enc.strVars.length === 0 &&
                 enc.childProcs.length === 0 &&
-                shared.vars.length <= 246 &&
-                shared.lists.length <= 64 &&
-                !shared.lists.some(l => l.isValList || l.hasStrings);
+                isolated.vars.length <= 246 &&
+                isolated.lists.length <= 64 &&
+                !isolated.lists.some(l => l.isValList || l.hasStrings);
             if (ok) {
                 nextEligible.push(v);
-                encodedList.push({
-                    variant: v,
-                    bytes: enc.bytes,
-                    numParams: nArgs,
-                    hasReturn: hasRet,
-                    maxRepeatSlots: enc.maxRepeatSlots,
-                    loopCount: enc.loopCount,
-                    localCallCount: enc.localCallCount
-                });
             } else {
                 changed = true;
             }
         }
 
         eligible = nextEligible;
-        if (!changed) {
-            finalEncoded = encodedList;
-            finalShared = shared;
-            break;
-        }
+        if (!changed) break;
     }
 
-    if (!finalEncoded || finalEncoded.length < 2 || !finalShared) {
+    if (eligible.length < 2) {
         spriteMultiWasmCache.set(irProcedures, null);
         return null;
     }
-    const anyLocalCalls = finalEncoded.some(e => e.localCallCount > 0);
-    if (!anyLocalCalls) {
+
+    // Stage B: Final shared-table encoding over the clean, verified pure-numeric set
+    const localFnMap = new Map();
+    for (let i = 0; i < eligible.length; i++) {
+        localFnMap.set(eligible[i], i);
+    }
+    const finalShared = {
+        consts: [],
+        constMap: new Map(),
+        vars: [],
+        varMap: new Map(),
+        lists: [],
+        listMap: new Map(),
+        keyConsts: [],
+        keyConstMap: new Map(),
+        localFnMap
+    };
+    const finalEncoded = [];
+    for (let i = 0; i < eligible.length; i++) {
+        const v = eligible[i];
+        const p = irProcedures[v];
+        const nArgs = Array.isArray(p.arguments) ? p.arguments.length : 0;
+        const hasRet = Boolean(p.return);
+        const enc = new IrEncoder(nArgs, hasRet, new Set(), null, finalShared);
+        enc.irProcedures = irProcedures;
+        enc.inlineVariantSet.add(v);
+        if (!enc.emitStack(p.stack) || enc.failed || finalShared.vars.length > 246 || finalShared.lists.length > 64) {
+            spriteMultiWasmCache.set(irProcedures, null);
+            return null;
+        }
+        finalEncoded.push({
+            variant: v,
+            bytes: enc.bytes,
+            numParams: nArgs,
+            hasReturn: hasRet,
+            maxRepeatSlots: enc.maxRepeatSlots,
+            loopCount: enc.loopCount,
+            localCallCount: enc.localCallCount
+        });
+    }
+
+    const totalLocalCalls = finalEncoded.reduce((acc, e) => acc + e.localCallCount, 0);
+    if (totalLocalCalls === 0) {
         spriteMultiWasmCache.set(irProcedures, null);
         return null;
     }
@@ -1654,6 +1681,7 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
             localCallCount: e.localCallCount
         });
     }
+    recordDiag('info', 'WASM-JIT', `Compiled multi-fn sprite WASM module: ${finalEncoded.length} procs (${totalLocalCalls} native calls, ${totalVars} vars, ${totalLists} lists)`);
     const result = {
         wasmModule,
         vars: finalShared.vars,
