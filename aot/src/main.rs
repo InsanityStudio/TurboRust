@@ -102,8 +102,8 @@ fn run_cli() {
         r.total_targets, r.total_blocks, r.total_procs, r.green_flag_hats, r.broadcast_hats
     );
     println!(
-        "Type Inference: {} f64 vars / {} dyn vars | {} Vec<f64> lists / {} Vec<Value> lists",
-        r.f64_vars, r.dyn_vars, r.f64_lists, r.dyn_lists
+        "Type Inference: {} f64 vars / {} dyn vars | {} Vec<f64> lists / {} Vec<Value> lists | {} f64 params / {} dyn params",
+        r.f64_vars, r.dyn_vars, r.f64_lists, r.dyn_lists, r.f64_params, r.dyn_params
     );
     if !r.unsupported_opcodes.is_empty() {
         let total_unsup: usize = r.unsupported_opcodes.values().sum();

@@ -48,6 +48,7 @@ pub struct ProcInfo {
     pub body_first_block: Option<String>,
     pub arg_ids: Vec<String>,
     pub arg_names: Vec<String>,
+    pub arg_types: Vec<VarType>,
     pub warp: bool,
 }
 
@@ -74,6 +75,8 @@ pub struct AnalysisReport {
     pub dyn_vars: usize,
     pub f64_lists: usize,
     pub dyn_lists: usize,
+    pub f64_params: usize,
+    pub dyn_params: usize,
     pub total_procs: usize,
     pub green_flag_hats: usize,
     pub broadcast_hats: usize,
@@ -137,10 +140,10 @@ impl AnalyzedProject {
 
 fn is_json_strict_f64(v: &JsonValue) -> bool {
     match v {
-        JsonValue::Num(n) => n.is_finite(),
+        JsonValue::Num(n) => !n.is_nan(),
         JsonValue::Str(s) => {
             let t = s.trim();
-            !t.is_empty() && t.parse::<f64>().map(|n| n.is_finite()).unwrap_or(false)
+            !t.is_empty() && t.parse::<f64>().map(|n| !n.is_nan()).unwrap_or(false)
         }
         _ => false,
     }
@@ -151,7 +154,7 @@ fn is_numeric_expr(target: &Sb3Target, input: &Sb3Input) -> bool {
         Sb3Input::Number(_) => true,
         Sb3Input::StringLit(s) => {
             let t = s.trim();
-            !t.is_empty() && t.parse::<f64>().map(|n| n.is_finite()).unwrap_or(false)
+            !t.is_empty() && t.parse::<f64>().map(|n| !n.is_nan()).unwrap_or(false)
         }
         Sb3Input::BlockRef(bid) => {
             let Some(b) = target.blocks.get(bid) else {
@@ -179,6 +182,7 @@ fn is_numeric_expr(target: &Sb3Target, input: &Sb3Input) -> bool {
                     | "sensing_mousex"
                     | "sensing_mousey"
                     | "sensing_dayssince2000"
+                    | "sensing_current"
                     | "sensing_distanceto"
             )
         }
@@ -251,135 +255,11 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
         }
     }
 
-    // 2. Fixed-point type inference: demote any var/list that receives a non-numeric value
-    //    (e.g. string literal, join, letter_of, dynamic var, procedure arg, etc.).
-    let mut dyn_var_keys: BTreeSet<String> = vars
-        .iter()
-        .filter(|(_, v)| v.ty == VarType::Value)
-        .map(|(k, _)| k.clone())
-        .collect();
-    let mut dyn_list_keys: BTreeSet<String> = lists
-        .iter()
-        .filter(|(_, l)| l.ty == ListType::Value)
-        .map(|(k, _)| k.clone())
-        .collect();
-
-    let resolve_var_key = |t_idx: usize, id: Option<&str>, name: &str| -> Option<String> {
-        if let Some(vid) = id {
-            if let Some(k) = var_by_id.get(&(t_idx, vid.to_string())) {
-                return Some(k.clone());
-            }
-            if let Some(k) = var_by_id.get(&(stage_idx, vid.to_string())) {
-                return Some(k.clone());
-            }
-        }
-        var_by_name
-            .get(&(t_idx, name.to_string()))
-            .or_else(|| var_by_name.get(&(stage_idx, name.to_string())))
-            .cloned()
-    };
-
-    let resolve_list_key = |t_idx: usize, id: Option<&str>, name: &str| -> Option<String> {
-        if let Some(lid) = id {
-            if let Some(k) = list_by_id.get(&(t_idx, lid.to_string())) {
-                return Some(k.clone());
-            }
-            if let Some(k) = list_by_id.get(&(stage_idx, lid.to_string())) {
-                return Some(k.clone());
-            }
-        }
-        list_by_name
-            .get(&(t_idx, name.to_string()))
-            .or_else(|| list_by_name.get(&(stage_idx, name.to_string())))
-            .cloned()
-    };
-
-    for _pass in 0..8 {
-        let mut changed = false;
-        for (t_idx, target) in proj.targets.iter().enumerate() {
-            for block in target.blocks.values() {
-                match block.opcode.as_str() {
-                    "data_setvariableto" => {
-                        if let Some(fld) = block.fields.get("VARIABLE") {
-                            if let Some(vk) =
-                                resolve_var_key(t_idx, fld.id.as_deref(), &fld.value)
-                            {
-                                if !dyn_var_keys.contains(&vk) {
-                                    let val_is_num = block
-                                        .inputs
-                                        .get("VALUE")
-                                        .map(|inp| {
-                                            input_is_proven_f64(
-                                                t_idx,
-                                                target,
-                                                inp,
-                                                &dyn_var_keys,
-                                                &dyn_list_keys,
-                                                &resolve_var_key,
-                                                &resolve_list_key,
-                                            )
-                                        })
-                                        .unwrap_or(false);
-                                    if !val_is_num {
-                                        dyn_var_keys.insert(vk);
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "data_addtolist" | "data_insertatlist" | "data_replaceitemoflist" => {
-                        if let Some(fld) = block.fields.get("LIST") {
-                            if let Some(lk) =
-                                resolve_list_key(t_idx, fld.id.as_deref(), &fld.value)
-                            {
-                                if !dyn_list_keys.contains(&lk) {
-                                    let val_is_num = block
-                                        .inputs
-                                        .get("ITEM")
-                                        .map(|inp| {
-                                            input_is_proven_f64(
-                                                t_idx,
-                                                target,
-                                                inp,
-                                                &dyn_var_keys,
-                                                &dyn_list_keys,
-                                                &resolve_var_key,
-                                                &resolve_list_key,
-                                            )
-                                        })
-                                        .unwrap_or(false);
-                                    if !val_is_num {
-                                        dyn_list_keys.insert(lk);
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    for (k, v) in vars.iter_mut() {
-        if dyn_var_keys.contains(k) {
-            v.ty = VarType::Value;
-        }
-    }
-    for (k, l) in lists.iter_mut() {
-        if dyn_list_keys.contains(k) {
-            l.ty = ListType::Value;
-        }
-    }
-
-    // 3. Collect procedures, hats, broadcasts, and opcode coverage stats.
+    // 2. Collect procedures, hats, broadcasts, key hats, and opcode coverage stats BEFORE
+    //    type inference so we can infer f64 procedure parameters interprocedurally!
     let mut procs = Vec::new();
     let mut proc_by_code = BTreeMap::new();
+    let mut proc_by_def_block: BTreeMap<(usize, String), usize> = BTreeMap::new();
     let mut hats = Vec::new();
     let mut broadcasts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut key_hats: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -402,6 +282,9 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
                                 let p_idx = procs.len();
                                 let fn_name = format!("proc_{p_idx}");
                                 proc_by_code.insert((t_idx, mut_info.proccode.clone()), p_idx);
+                                proc_by_def_block.insert((t_idx, block.id.clone()), p_idx);
+                                // Boolean arguments (%b) stay Value; numeric/string args (%s) start optimistically as F64!
+                                let arg_types = vec![VarType::F64; mut_info.argument_names.len()];
                                 procs.push(ProcInfo {
                                     fn_name,
                                     target_idx: t_idx,
@@ -410,6 +293,7 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
                                     body_first_block: block.next.clone(),
                                     arg_ids: mut_info.argument_ids.clone(),
                                     arg_names: mut_info.argument_names.clone(),
+                                    arg_types,
                                     warp: mut_info.warp,
                                 });
                             }
@@ -460,10 +344,192 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
         }
     }
 
+    // Map every block inside a procedure body to its owning p_idx via parent-chain walk.
+    let mut block_to_proc: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    for (t_idx, target) in proj.targets.iter().enumerate() {
+        for bid in target.blocks.keys() {
+            let mut cur = Some(bid.as_str());
+            let mut guard = 0usize;
+            while let Some(id) = cur {
+                guard += 1;
+                if guard > 2000 { break; }
+                if let Some(&p_idx) = proc_by_def_block.get(&(t_idx, id.to_string())) {
+                    block_to_proc.insert((t_idx, bid.clone()), p_idx);
+                    break;
+                }
+                cur = target.blocks.get(id).and_then(|b| b.parent.as_deref());
+            }
+        }
+    }
+
+    // 3. Interprocedural fixed-point type inference: demote any var, list, or procedure parameter
+    //    that receives a non-numeric value.
+    let mut dyn_var_keys: BTreeSet<String> = vars
+        .iter()
+        .filter(|(_, v)| v.ty == VarType::Value)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut dyn_list_keys: BTreeSet<String> = lists
+        .iter()
+        .filter(|(_, l)| l.ty == ListType::Value)
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let resolve_var_key = |t_idx: usize, id: Option<&str>, name: &str| -> Option<String> {
+        if let Some(vid) = id {
+            if let Some(k) = var_by_id.get(&(t_idx, vid.to_string())) {
+                return Some(k.clone());
+            }
+            if let Some(k) = var_by_id.get(&(stage_idx, vid.to_string())) {
+                return Some(k.clone());
+            }
+        }
+        var_by_name
+            .get(&(t_idx, name.to_string()))
+            .or_else(|| var_by_name.get(&(stage_idx, name.to_string())))
+            .cloned()
+    };
+
+    let resolve_list_key = |t_idx: usize, id: Option<&str>, name: &str| -> Option<String> {
+        if let Some(lid) = id {
+            if let Some(k) = list_by_id.get(&(t_idx, lid.to_string())) {
+                return Some(k.clone());
+            }
+            if let Some(k) = list_by_id.get(&(stage_idx, lid.to_string())) {
+                return Some(k.clone());
+            }
+        }
+        list_by_name
+            .get(&(t_idx, name.to_string()))
+            .or_else(|| list_by_name.get(&(stage_idx, name.to_string())))
+            .cloned()
+    };
+
+    for _pass in 0..16 {
+        let mut changed = false;
+        for (t_idx, target) in proj.targets.iter().enumerate() {
+            for block in target.blocks.values() {
+                match block.opcode.as_str() {
+                    "procedures_call" => {
+                        if let Some(mut_info) = &block.mutation {
+                            if let Some(&p_idx) = proc_by_code.get(&(t_idx, mut_info.proccode.clone())) {
+                                let arg_ids = procs[p_idx].arg_ids.clone();
+                                for (ai, aid) in arg_ids.iter().enumerate() {
+                                    if procs[p_idx].arg_types[ai] == VarType::F64 {
+                                        let inp = block.inputs.get(aid).unwrap_or(&Sb3Input::Empty);
+                                        let is_num = input_is_proven_f64(
+                                            t_idx,
+                                            target,
+                                            inp,
+                                            &dyn_var_keys,
+                                            &dyn_list_keys,
+                                            &procs,
+                                            &block_to_proc,
+                                            &resolve_var_key,
+                                            &resolve_list_key,
+                                        );
+                                        if !is_num {
+                                            procs[p_idx].arg_types[ai] = VarType::Value;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "data_setvariableto" => {
+                        if let Some(fld) = block.fields.get("VARIABLE") {
+                            if let Some(vk) =
+                                resolve_var_key(t_idx, fld.id.as_deref(), &fld.value)
+                            {
+                                if !dyn_var_keys.contains(&vk) {
+                                    let val_is_num = block
+                                        .inputs
+                                        .get("VALUE")
+                                        .map(|inp| {
+                                            input_is_proven_f64(
+                                                t_idx,
+                                                target,
+                                                inp,
+                                                &dyn_var_keys,
+                                                &dyn_list_keys,
+                                                &procs,
+                                                &block_to_proc,
+                                                &resolve_var_key,
+                                                &resolve_list_key,
+                                            )
+                                        })
+                                        .unwrap_or(false);
+                                    if !val_is_num {
+                                        dyn_var_keys.insert(vk);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "data_addtolist" | "data_insertatlist" | "data_replaceitemoflist" => {
+                        if let Some(fld) = block.fields.get("LIST") {
+                            if let Some(lk) =
+                                resolve_list_key(t_idx, fld.id.as_deref(), &fld.value)
+                            {
+                                if !dyn_list_keys.contains(&lk) {
+                                    let val_is_num = block
+                                        .inputs
+                                        .get("ITEM")
+                                        .map(|inp| {
+                                            input_is_proven_f64(
+                                                t_idx,
+                                                target,
+                                                inp,
+                                                &dyn_var_keys,
+                                                &dyn_list_keys,
+                                                &procs,
+                                                &block_to_proc,
+                                                &resolve_var_key,
+                                                &resolve_list_key,
+                                            )
+                                        })
+                                        .unwrap_or(false);
+                                    if !val_is_num {
+                                        dyn_list_keys.insert(lk);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (k, v) in vars.iter_mut() {
+        if dyn_var_keys.contains(k) {
+            v.ty = VarType::Value;
+        }
+    }
+    for (k, l) in lists.iter_mut() {
+        if dyn_list_keys.contains(k) {
+            l.ty = ListType::Value;
+        }
+    }
+
     let f64_vars = vars.values().filter(|v| v.ty == VarType::F64).count();
     let dyn_vars = vars.len() - f64_vars;
     let f64_lists = lists.values().filter(|l| l.ty == ListType::F64).count();
     let dyn_lists = lists.len() - f64_lists;
+    let f64_params = procs
+        .iter()
+        .flat_map(|p| p.arg_types.iter())
+        .filter(|&&t| t == VarType::F64)
+        .count();
+    let total_params: usize = procs.iter().map(|p| p.arg_types.len()).sum();
+    let dyn_params = total_params - f64_params;
     let green_flag_hats = hats
         .iter()
         .filter(|h| matches!(h.kind, HatKind::GreenFlag))
@@ -480,6 +546,8 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
         dyn_vars,
         f64_lists,
         dyn_lists,
+        f64_params,
+        dyn_params,
         total_procs: procs.len(),
         green_flag_hats,
         broadcast_hats,
@@ -509,6 +577,8 @@ fn input_is_proven_f64(
     input: &Sb3Input,
     dyn_vars: &BTreeSet<String>,
     dyn_lists: &BTreeSet<String>,
+    procs: &[ProcInfo],
+    block_to_proc: &BTreeMap<(usize, String), usize>,
     resolve_var_key: &impl Fn(usize, Option<&str>, &str) -> Option<String>,
     resolve_list_key: &impl Fn(usize, Option<&str>, &str) -> Option<String>,
 ) -> bool {
@@ -530,6 +600,17 @@ fn input_is_proven_f64(
                     .and_then(|f| resolve_list_key(t_idx, f.id.as_deref(), &f.value))
                     .map(|k| !dyn_lists.contains(&k))
                     .unwrap_or(false),
+                "argument_reporter_string_number" => {
+                    if let (Some(name), Some(&p_idx)) = (
+                        b.fields.get("VALUE").map(|f| &f.value),
+                        block_to_proc.get(&(t_idx, bid.clone())),
+                    ) {
+                        if let Some(pos) = procs[p_idx].arg_names.iter().position(|n| n == name) {
+                            return procs[p_idx].arg_types[pos] == VarType::F64;
+                        }
+                    }
+                    false
+                }
                 _ => false,
             }
         }

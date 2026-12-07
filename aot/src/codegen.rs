@@ -7,6 +7,8 @@ use crate::sb3::{Sb3Block, Sb3Input, Sb3Project, Sb3Target};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+type ArgMap = BTreeMap<String, (String, VarType)>;
+
 pub fn generate_rust(
     proj: &Sb3Project,
     analyzed: &AnalyzedProject,
@@ -668,11 +670,15 @@ fn run_main() {
 
     fn emit_proc(&mut self, p_idx: usize, p: &'a ProcInfo, forever_split: Option<(&'a str, Option<&'a str>)>) {
         let mut params = Vec::with_capacity(p.arg_names.len());
-        let mut arg_map = BTreeMap::new();
+        let mut arg_map: ArgMap = BTreeMap::new();
         for (i, name) in p.arg_names.iter().enumerate() {
             let pname = format!("p_{i}");
-            params.push(format!("{pname}: Value"));
-            arg_map.insert(name.clone(), pname);
+            let ty = p.arg_types.get(i).copied().unwrap_or(VarType::Value);
+            match ty {
+                VarType::F64 => params.push(format!("{pname}: f64")),
+                VarType::Value => params.push(format!("{pname}: Value")),
+            }
+            arg_map.insert(name.clone(), (pname, ty));
         }
         let sig = if params.is_empty() {
             format!("pub fn {}(&mut self) {{ // {}", p.fn_name, sanitize_comment(&p.proccode))
@@ -710,7 +716,7 @@ fn run_main() {
         &mut self,
         t_idx: usize,
         cur: Option<&'a str>,
-        arg_map: &BTreeMap<String, String>,
+        arg_map: &ArgMap,
     ) {
         self.emit_chain_until(t_idx, cur, None, arg_map);
     }
@@ -720,7 +726,7 @@ fn run_main() {
         t_idx: usize,
         mut cur: Option<&'a str>,
         stop_at: Option<&str>,
-        arg_map: &BTreeMap<String, String>,
+        arg_map: &ArgMap,
     ) {
         let target = &self.proj.targets[t_idx];
         let mut visited = 0usize;
@@ -745,7 +751,7 @@ fn run_main() {
         t_idx: usize,
         target: &'a Sb3Target,
         block: &'a Sb3Block,
-        arg_map: &BTreeMap<String, String>,
+        arg_map: &ArgMap,
     ) {
         match block.opcode.as_str() {
             "data_setvariableto" => {
@@ -1016,9 +1022,13 @@ fn run_main() {
                     {
                         let p = &self.analyzed.procs[p_idx];
                         let mut args = Vec::with_capacity(p.arg_ids.len());
-                        for aid in &p.arg_ids {
+                        for (ai, aid) in p.arg_ids.iter().enumerate() {
                             let inp = block.inputs.get(aid).unwrap_or(&Sb3Input::Empty);
-                            args.push(self.emit_val(t_idx, target, inp, arg_map));
+                            let ty = p.arg_types.get(ai).copied().unwrap_or(VarType::Value);
+                            match ty {
+                                VarType::F64 => args.push(self.emit_num(t_idx, target, inp, arg_map)),
+                                VarType::Value => args.push(self.emit_val(t_idx, target, inp, arg_map)),
+                            }
                         }
                         self.line(&format!("self.{}({});", p.fn_name, args.join(", ")));
                     }
@@ -1222,7 +1232,7 @@ fn run_main() {
         t_idx: usize,
         target: &Sb3Target,
         input: &Sb3Input,
-        arg_map: &BTreeMap<String, String>,
+        arg_map: &ArgMap,
     ) -> String {
         match input {
             Sb3Input::Number(n) => fmt_f64(*n),
@@ -1284,7 +1294,17 @@ fn run_main() {
                     "operator_mathop" => {
                         let op = b.fields.get("OPERATOR").map(|f| f.value.as_str()).unwrap_or("abs");
                         let n = self.emit_num(t_idx, target, b.inputs.get("NUM").unwrap_or(&Sb3Input::Empty), arg_map);
-                        format!("scratch_math_op({op:?}, {n})")
+                        match op {
+                            "abs" => format!("({n}).abs()"),
+                            "floor" => format!("({n}).floor()"),
+                            "ceiling" => format!("({n}).ceil()"),
+                            "sqrt" => format!("({n}).sqrt()"),
+                            "ln" => format!("({n}).ln()"),
+                            "log" => format!("({n}).log10()"),
+                            "e ^" => format!("({n}).exp()"),
+                            "10 ^" => format!("10.0_f64.powf({n})"),
+                            _ => format!("scratch_math_op({op:?}, {n})"),
+                        }
                     }
                     "operator_random" => format!(
                         "self.rng.random_range({}, {})",
@@ -1326,9 +1346,9 @@ fn run_main() {
                                         self.emit_num(t_idx, target, inp, arg_map)
                                     ),
                                     ListType::Value => format!(
-                                        "list_val_find(&self.{}, &({}))",
+                                        "list_val_find(&self.{}, {})",
                                         l.field_name,
-                                        self.emit_val(t_idx, target, inp, arg_map)
+                                        self.emit_val_ref(t_idx, target, inp, arg_map)
                                     ),
                                 };
                             }
@@ -1337,8 +1357,11 @@ fn run_main() {
                     }
                     "argument_reporter_string_number" => {
                         if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
-                            if let Some(pname) = arg_map.get(name) {
-                                return format!("{pname}.to_num()");
+                            if let Some((pname, ty)) = arg_map.get(name) {
+                                return match ty {
+                                    VarType::F64 => pname.clone(),
+                                    VarType::Value => format!("{pname}.to_num()"),
+                                };
                             }
                         }
                         "0.0_f64".to_string()
@@ -1376,7 +1399,7 @@ fn run_main() {
         t_idx: usize,
         target: &Sb3Target,
         input: &Sb3Input,
-        arg_map: &BTreeMap<String, String>,
+        arg_map: &ArgMap,
     ) -> String {
         match input {
             Sb3Input::Number(n) => format!("Value::Num({})", fmt_f64(*n)),
@@ -1420,8 +1443,11 @@ fn run_main() {
                     }
                     "argument_reporter_string_number" | "argument_reporter_boolean" => {
                         if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
-                            if let Some(pname) = arg_map.get(name) {
-                                return format!("{pname}.clone()");
+                            if let Some((pname, ty)) = arg_map.get(name) {
+                                return match ty {
+                                    VarType::F64 => format!("Value::Num({pname})"),
+                                    VarType::Value => format!("{pname}.clone()"),
+                                };
                             }
                         }
                         "Value::Num(0.0)".to_string()
@@ -1438,12 +1464,45 @@ fn run_main() {
         }
     }
 
+    /// Borrow `&Value` directly for dynamic variables & parameters without `.clone()`.
+    fn emit_val_ref(
+        &self,
+        t_idx: usize,
+        target: &Sb3Target,
+        input: &Sb3Input,
+        arg_map: &ArgMap,
+    ) -> String {
+        match input {
+            Sb3Input::VarRef { id, name } => {
+                if let Some(v) = self.analyzed.resolve_var(t_idx, Some(id), name) {
+                    if v.ty == VarType::Value {
+                        return format!("&self.{}", v.field_name);
+                    }
+                }
+                format!("&({})", self.emit_val(t_idx, target, input, arg_map))
+            }
+            Sb3Input::BlockRef(bid) => {
+                if let Some(b) = target.blocks.get(bid) {
+                    if b.opcode == "argument_reporter_string_number" || b.opcode == "argument_reporter_boolean" {
+                        if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
+                            if let Some((pname, VarType::Value)) = arg_map.get(name) {
+                                return format!("&{pname}");
+                            }
+                        }
+                    }
+                }
+                format!("&({})", self.emit_val(t_idx, target, input, arg_map))
+            }
+            _ => format!("&({})", self.emit_val(t_idx, target, input, arg_map)),
+        }
+    }
+
     fn emit_str(
         &self,
         t_idx: usize,
         target: &Sb3Target,
         input: &Sb3Input,
-        arg_map: &BTreeMap<String, String>,
+        arg_map: &ArgMap,
     ) -> String {
         match input {
             Sb3Input::StringLit(s) => format!("{s:?}.to_string()"),
@@ -1478,7 +1537,7 @@ fn run_main() {
         t_idx: usize,
         target: &Sb3Target,
         input: &Sb3Input,
-        arg_map: &BTreeMap<String, String>,
+        arg_map: &ArgMap,
     ) -> String {
         match input {
             Sb3Input::BlockRef(bid) => {
@@ -1489,39 +1548,39 @@ fn run_main() {
                     "operator_lt" => {
                         let a = b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty);
                         let c = b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty);
-                        if self.is_fast_f64_input(t_idx, target, a) && self.is_fast_f64_input(t_idx, target, c) {
+                        if self.is_fast_f64_input(t_idx, target, a, arg_map) && self.is_fast_f64_input(t_idx, target, c, arg_map) {
                             format!("({} < {})", self.emit_num(t_idx, target, a, arg_map), self.emit_num(t_idx, target, c, arg_map))
                         } else {
                             format!(
-                                "scratch_lt(&({}), &({}))",
-                                self.emit_val(t_idx, target, a, arg_map),
-                                self.emit_val(t_idx, target, c, arg_map)
+                                "scratch_lt({}, {})",
+                                self.emit_val_ref(t_idx, target, a, arg_map),
+                                self.emit_val_ref(t_idx, target, c, arg_map)
                             )
                         }
                     }
                     "operator_gt" => {
                         let a = b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty);
                         let c = b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty);
-                        if self.is_fast_f64_input(t_idx, target, a) && self.is_fast_f64_input(t_idx, target, c) {
+                        if self.is_fast_f64_input(t_idx, target, a, arg_map) && self.is_fast_f64_input(t_idx, target, c, arg_map) {
                             format!("({} > {})", self.emit_num(t_idx, target, a, arg_map), self.emit_num(t_idx, target, c, arg_map))
                         } else {
                             format!(
-                                "scratch_gt(&({}), &({}))",
-                                self.emit_val(t_idx, target, a, arg_map),
-                                self.emit_val(t_idx, target, c, arg_map)
+                                "scratch_gt({}, {})",
+                                self.emit_val_ref(t_idx, target, a, arg_map),
+                                self.emit_val_ref(t_idx, target, c, arg_map)
                             )
                         }
                     }
                     "operator_equals" => {
                         let a = b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty);
                         let c = b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty);
-                        if self.is_fast_f64_input(t_idx, target, a) && self.is_fast_f64_input(t_idx, target, c) {
+                        if self.is_fast_f64_input(t_idx, target, a, arg_map) && self.is_fast_f64_input(t_idx, target, c, arg_map) {
                             format!("({} == {})", self.emit_num(t_idx, target, a, arg_map), self.emit_num(t_idx, target, c, arg_map))
                         } else {
                             format!(
-                                "scratch_eq(&({}), &({}))",
-                                self.emit_val(t_idx, target, a, arg_map),
-                                self.emit_val(t_idx, target, c, arg_map)
+                                "scratch_eq({}, {})",
+                                self.emit_val_ref(t_idx, target, a, arg_map),
+                                self.emit_val_ref(t_idx, target, c, arg_map)
                             )
                         }
                     }
@@ -1555,9 +1614,9 @@ fn run_main() {
                                         self.emit_num(t_idx, target, inp, arg_map)
                                     ),
                                     ListType::Value => format!(
-                                        "(list_val_find(&self.{}, &({})) > 0.0)",
+                                        "(list_val_find(&self.{}, {}) > 0.0)",
                                         l.field_name,
-                                        self.emit_val(t_idx, target, inp, arg_map)
+                                        self.emit_val_ref(t_idx, target, inp, arg_map)
                                     ),
                                 };
                             }
@@ -1587,8 +1646,11 @@ fn run_main() {
                     }
                     "argument_reporter_boolean" | "argument_reporter_string_number" => {
                         if let Some(name) = b.fields.get("VALUE").map(|f| f.value.as_str()) {
-                            if let Some(pname) = arg_map.get(name) {
-                                return format!("{pname}.to_bool()");
+                            if let Some((pname, ty)) = arg_map.get(name) {
+                                return match ty {
+                                    VarType::F64 => format!("({pname} != 0.0_f64 && !{pname}.is_nan())"),
+                                    VarType::Value => format!("{pname}.to_bool()"),
+                                };
                             }
                             if name == "is compiled?" || name == "is TurboWarp?" {
                                 return "true".to_string();
@@ -1603,9 +1665,13 @@ fn run_main() {
         }
     }
 
-    fn is_fast_f64_input(&self, t_idx: usize, target: &Sb3Target, input: &Sb3Input) -> bool {
+    fn is_fast_f64_input(&self, t_idx: usize, target: &Sb3Target, input: &Sb3Input, arg_map: &ArgMap) -> bool {
         match input {
             Sb3Input::Number(_) => true,
+            Sb3Input::StringLit(s) => {
+                let t = s.trim();
+                !t.is_empty() && t.parse::<f64>().map(|n| !n.is_nan()).unwrap_or(false)
+            }
             Sb3Input::VarRef { id, name } => self
                 .analyzed
                 .resolve_var(t_idx, Some(id), name)
@@ -1631,12 +1697,23 @@ fn run_main() {
                     | "motion_yposition"
                     | "motion_direction"
                     | "looks_size"
-                    | "sensing_timer" => true,
+                    | "looks_costumenumbername"
+                    | "sensing_timer"
+                    | "sensing_mousex"
+                    | "sensing_mousey"
+                    | "sensing_dayssince2000"
+                    | "sensing_current" => true,
                     "data_itemoflist" => b
                         .fields
                         .get("LIST")
                         .and_then(|f| self.analyzed.resolve_list(t_idx, f.id.as_deref(), &f.value))
                         .map(|l| l.ty == ListType::F64)
+                        .unwrap_or(false),
+                    "argument_reporter_string_number" => b
+                        .fields
+                        .get("VALUE")
+                        .and_then(|f| arg_map.get(&f.value))
+                        .map(|(_, ty)| *ty == VarType::F64)
                         .unwrap_or(false),
                     _ => false,
                 }
