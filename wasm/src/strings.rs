@@ -44,19 +44,52 @@ fn try_parse_scratch_num(s: &str) -> Option<f64> {
     }
 }
 
-/// Rust WASM String Interning Pool for Scratch string operations inside WASM JIT.
+/// NaN-boxed Scratch value stored in 64 bits:
+/// - Any non-tagged bit pattern is a standard IEEE-754 `f64` (NaNs canonicalized to `CANONICAL_QNAN`).
+/// - A `StringPool` handle `h: u32` is encoded as `VAL_STR_TAG | (h as u64)`.
+const VAL_STR_TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+const VAL_STR_TAG: u64 = 0xFFF9_0000_0000_0000;
+const CANONICAL_QNAN: u64 = 0x7FF8_0000_0000_0000;
+
+#[inline]
+fn box_num(n: f64) -> u64 {
+    if n.is_nan() {
+        CANONICAL_QNAN
+    } else {
+        n.to_bits()
+    }
+}
+
+#[inline]
+fn box_str(h: u32) -> u64 {
+    VAL_STR_TAG | (h as u64)
+}
+
+#[inline]
+fn is_boxed_str(v: u64) -> bool {
+    (v & VAL_STR_TAG_MASK) == VAL_STR_TAG
+}
+
+/// Rust WASM String Interning Pool & Unified NaN-Boxed ScratchValue List Store
+/// for Scratch string and mixed-list operations inside WASM JIT.
 ///
 /// Handle `0` is always the empty string `""`. Strings can be interned persistently
-/// (compile-time constants) or ephemerally per procedure invocation and reclaimed
-/// via `mark()` / `reset_to_mark()` in O(delta) with zero JS GC churn.
+/// (compile-time constants & persistent `val_lists`) or ephemerally per procedure
+/// invocation and reclaimed via `mark()` / `reset_to_mark()` in O(delta) with zero JS GC churn.
 #[wasm_bindgen]
 pub struct StringPool {
     strings: Vec<String>,
     index: HashMap<String, u32>,
     /// Scratchpad buffer of `i32` string handles for WASM JIT string variables (up to 64 vars).
     jit_str_vars: Vec<i32>,
-    /// Direct WASM-to-WASM string list slots (up to 64 lists), each storing `StringPool` handles.
-    str_lists: Vec<Vec<u32>>,
+    /// Persistent NaN-boxed ScratchValue lists (handles `0..N`), holding both `f64` and `StringPool` handles.
+    val_lists: Vec<Vec<u64>>,
+    /// Active WASM JIT slot (`0..63`) -> persistent `val_lists` handle mapping.
+    jit_slot_handles: [u32; 64],
+    /// Monotonic epoch bumped if string pool overflow ever evicts persistent list strings.
+    val_list_epoch: u32,
+    /// Minimum string pool watermark protected from `reset_to_mark` while persistent lists hold handles.
+    persist_mark: usize,
 }
 
 const MAX_POOL_STRINGS: usize = 65_536;
@@ -73,7 +106,10 @@ impl StringPool {
             strings,
             index,
             jit_str_vars: vec![0; 64],
-            str_lists: (0..64).map(|_| Vec::new()).collect(),
+            val_lists: Vec::new(),
+            jit_slot_handles: [u32::MAX; 64],
+            val_list_epoch: 1,
+            persist_mark: 1,
         }
     }
 
@@ -89,8 +125,12 @@ impl StringPool {
         self.strings.len() as u32
     }
 
+    pub fn val_list_epoch(&self) -> u32 {
+        self.val_list_epoch
+    }
+
     pub fn reset_to_mark(&mut self, mark: u32) {
-        let target = (mark as usize).max(1);
+        let target = (mark as usize).max(self.persist_mark).max(1);
         while self.strings.len() > target {
             if let Some(removed) = self.strings.pop() {
                 self.index.remove(&removed);
@@ -106,8 +146,21 @@ impl StringPool {
             return id;
         }
         if self.strings.len() >= MAX_POOL_STRINGS {
-            // Soft-evict transient tail past the first 4096 constant slots
-            self.reset_to_mark(4096);
+            // Soft-evict transient tail past the first 4096 constant slots.
+            // If persistent lists held handles above 4096, invalidate epoch so JS re-syncs cleanly.
+            if self.persist_mark > 4096 {
+                self.persist_mark = 1;
+                for list in &mut self.val_lists {
+                    list.clear();
+                }
+                self.val_list_epoch = self.val_list_epoch.wrapping_add(1);
+            }
+            let target = 4096usize.max(self.persist_mark);
+            while self.strings.len() > target {
+                if let Some(removed) = self.strings.pop() {
+                    self.index.remove(&removed);
+                }
+            }
         }
         let id = self.strings.len() as u32;
         let owned = s.to_owned();
@@ -276,31 +329,124 @@ impl StringPool {
         }
     }
 
-    pub fn clear_str_list(&mut self, slot: u32) {
-        if let Some(list) = self.str_lists.get_mut(slot as usize) {
+    pub fn alloc_val_list(&mut self) -> u32 {
+        let handle = self.val_lists.len() as u32;
+        self.val_lists.push(Vec::new());
+        handle
+    }
+
+    pub fn bind_val_list_slot(&mut self, slot: u32, handle: u32) {
+        if (slot as usize) < self.jit_slot_handles.len() {
+            self.jit_slot_handles[slot as usize] = handle;
+        }
+    }
+
+    pub fn get_val_list_slot_handle(&self, slot: u32) -> u32 {
+        self.jit_slot_handles
+            .get(slot as usize)
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
+    pub fn clear_val_list(&mut self, handle: u32) {
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
             list.clear();
         }
     }
 
-    pub fn push_str_list_str(&mut self, slot: u32, s: &str) {
-        let h = self.intern(s);
-        if let Some(list) = self.str_lists.get_mut(slot as usize) {
-            list.push(h);
+    pub fn push_val_list_num(&mut self, handle: u32, n: f64) {
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            list.push(box_num(n));
         }
     }
 
-    pub fn len_str_list(&self, slot: u32) -> u32 {
-        self.str_lists.get(slot as usize).map(|v| v.len() as u32).unwrap_or(0)
+    pub fn push_val_list_str(&mut self, handle: u32, s: &str) {
+        let h = self.intern(s);
+        if self.strings.len() > self.persist_mark {
+            self.persist_mark = self.strings.len();
+        }
+        if let Some(list) = self.val_lists.get_mut(handle as usize) {
+            list.push(box_str(h));
+        }
     }
 
-    pub fn get_str_list_item(&self, slot: u32, idx0: u32) -> String {
-        let h = self
-            .str_lists
-            .get(slot as usize)
+    pub fn len_val_list(&self, handle: u32) -> u32 {
+        self.val_lists
+            .get(handle as usize)
+            .map(|v| v.len() as u32)
+            .unwrap_or(0)
+    }
+
+    pub fn val_list_item_is_str(&self, handle: u32, idx0: u32) -> bool {
+        self.val_lists
+            .get(handle as usize)
+            .and_then(|v| v.get(idx0 as usize))
+            .map(|&bits| is_boxed_str(bits))
+            .unwrap_or(false)
+    }
+
+    pub fn val_list_item_num(&self, handle: u32, idx0: u32) -> f64 {
+        let bits = self
+            .val_lists
+            .get(handle as usize)
             .and_then(|v| v.get(idx0 as usize))
             .copied()
             .unwrap_or(0);
-        self.get(h)
+        if is_boxed_str(bits) {
+            self.to_f64(bits as u32)
+        } else {
+            f64::from_bits(bits)
+        }
+    }
+
+    pub fn val_list_item_str(&self, handle: u32, idx0: u32) -> String {
+        let bits = self
+            .val_lists
+            .get(handle as usize)
+            .and_then(|v| v.get(idx0 as usize))
+            .copied()
+            .unwrap_or(0);
+        if is_boxed_str(bits) {
+            self.get(bits as u32)
+        } else {
+            let n = f64::from_bits(bits);
+            if n == 0.0 {
+                "0".to_string()
+            } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+                (n as i64).to_string()
+            } else {
+                n.to_string()
+            }
+        }
+    }
+
+    /// Backwards-compatible helpers for slot-addressed string lists (used by unit tests).
+    pub fn clear_str_list(&mut self, slot: u32) {
+        let h = self.ensure_slot_handle(slot);
+        self.clear_val_list(h);
+    }
+
+    pub fn push_str_list_str(&mut self, slot: u32, s: &str) {
+        let h = self.ensure_slot_handle(slot);
+        self.push_val_list_str(h, s);
+    }
+
+    pub fn len_str_list(&self, slot: u32) -> u32 {
+        let h = self.get_val_list_slot_handle(slot);
+        if h == u32::MAX {
+            0
+        } else {
+            self.len_val_list(h)
+        }
+    }
+
+    pub fn get_str_list_item(&self, slot: u32, idx0: u32) -> String {
+        let h = self.get_val_list_slot_handle(slot);
+        if h == u32::MAX {
+            String::new()
+        } else {
+            self.val_list_item_str(h, idx0)
+        }
     }
 
     pub fn bind_for_jit(&mut self) {
@@ -318,6 +464,80 @@ impl StringPool {
             if ACTIVE_STR_POOL_DEPTH == 0 {
                 ACTIVE_STR_POOL_PTR = 0;
             }
+        }
+    }
+}
+
+impl StringPool {
+    #[inline]
+    fn ensure_slot_handle(&mut self, slot: u32) -> u32 {
+        let s = slot as usize;
+        if s < self.jit_slot_handles.len() {
+            let cur = self.jit_slot_handles[s];
+            if cur != u32::MAX && (cur as usize) < self.val_lists.len() {
+                return cur;
+            }
+            let h = self.alloc_val_list();
+            self.jit_slot_handles[s] = h;
+            return h;
+        }
+        u32::MAX
+    }
+
+    #[inline]
+    fn slot_list(&self, slot: i32) -> Option<&Vec<u64>> {
+        if slot < 0 || (slot as usize) >= self.jit_slot_handles.len() {
+            return None;
+        }
+        let h = self.jit_slot_handles[slot as usize];
+        if h == u32::MAX {
+            return None;
+        }
+        self.val_lists.get(h as usize)
+    }
+
+    #[inline]
+    fn slot_list_mut(&mut self, slot: i32) -> Option<&mut Vec<u64>> {
+        if slot < 0 || (slot as usize) >= self.jit_slot_handles.len() {
+            return None;
+        }
+        let h = self.jit_slot_handles[slot as usize];
+        if h == u32::MAX {
+            return None;
+        }
+        self.val_lists.get_mut(h as usize)
+    }
+
+    #[inline]
+    fn item_equals_f64(&self, bits: u64, target: f64) -> bool {
+        if !is_boxed_str(bits) {
+            return f64::from_bits(bits) == target;
+        }
+        let s = self
+            .strings
+            .get((bits as u32) as usize)
+            .map(String::as_str)
+            .unwrap_or("");
+        match try_parse_scratch_num(s) {
+            Some(n) => n == target,
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn item_equals_str(&self, bits: u64, target_h: u32) -> bool {
+        if is_boxed_str(bits) {
+            return self.equals_ci(bits as u32, target_h) != 0;
+        }
+        let n = f64::from_bits(bits);
+        let ts = self
+            .strings
+            .get(target_h as usize)
+            .map(String::as_str)
+            .unwrap_or("");
+        match try_parse_scratch_num(ts) {
+            Some(tn) => n == tn,
+            None => false,
         }
     }
 }
@@ -457,53 +677,277 @@ pub fn jit_str_gt(a: u32, b: u32) -> i32 {
     }
 }
 
-/// Direct WASM-to-WASM string list read: `item (idx1) of [slot]` -> `StringPool` handle.
+/// Direct WASM-to-WASM unified NaN-boxed list read as number: `item (idx1) of [slot]` -> `f64`.
 #[wasm_bindgen]
-pub fn jit_slist_get(slot: i32, idx1: f64) -> i32 {
+pub fn jit_vlist_get_num(slot: i32, idx1: f64) -> f64 {
     unsafe {
-        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
-            return 0;
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 || !idx1.is_finite() {
+            return 0.0;
         }
         let pool = &*(ACTIVE_STR_POOL_PTR as *const StringPool);
-        let Some(list) = pool.str_lists.get(slot as usize) else {
-            return 0;
+        let Some(list) = pool.slot_list(slot) else {
+            return 0.0;
         };
         let idx = (idx1.trunc() as isize) - 1;
         if idx < 0 || (idx as usize) >= list.len() {
+            return 0.0;
+        }
+        let bits = list[idx as usize];
+        if is_boxed_str(bits) {
+            pool.to_f64(bits as u32)
+        } else {
+            f64::from_bits(bits)
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list read as string: `item (idx1) of [slot]` -> `StringPool` handle.
+#[wasm_bindgen]
+pub fn jit_vlist_get_str(slot: i32, idx1: f64) -> i32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 || !idx1.is_finite() {
             return 0;
         }
-        list[idx as usize] as i32
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        let bits = {
+            let Some(list) = pool.slot_list(slot) else {
+                return 0;
+            };
+            let idx = (idx1.trunc() as isize) - 1;
+            if idx < 0 || (idx as usize) >= list.len() {
+                return 0;
+            }
+            list[idx as usize]
+        };
+        if is_boxed_str(bits) {
+            (bits as u32) as i32
+        } else {
+            pool.from_f64(f64::from_bits(bits)) as i32
+        }
     }
 }
 
-/// Direct WASM-to-WASM string list push: `add (handle) to [slot]`.
+/// Direct WASM-to-WASM unified NaN-boxed list replace with number.
 #[wasm_bindgen]
-pub fn jit_slist_push(slot: i32, handle: i32) {
+pub fn jit_vlist_set_num(slot: i32, idx1: f64, val: f64) {
     unsafe {
-        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 || !idx1.is_finite() {
             return;
         }
         let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
-        if let Some(list) = pool.str_lists.get_mut(slot as usize) {
-            list.push(handle as u32);
-        }
-    }
-}
-
-/// Direct WASM-to-WASM string list replace: `replace item (idx1) of [slot] with (handle)`.
-#[wasm_bindgen]
-pub fn jit_slist_set(slot: i32, idx1: f64, handle: i32) {
-    unsafe {
-        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
-            return;
-        }
-        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
-        let Some(list) = pool.str_lists.get_mut(slot as usize) else {
+        let Some(list) = pool.slot_list_mut(slot) else {
             return;
         };
         let idx = (idx1.trunc() as isize) - 1;
         if idx >= 0 && (idx as usize) < list.len() {
-            list[idx as usize] = handle as u32;
+            list[idx as usize] = box_num(val);
         }
     }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list replace with string handle.
+#[wasm_bindgen]
+pub fn jit_vlist_set_str(slot: i32, idx1: f64, handle: i32) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 || !idx1.is_finite() {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        let new_len = pool.strings.len();
+        if new_len > pool.persist_mark {
+            pool.persist_mark = new_len;
+        }
+        let Some(list) = pool.slot_list_mut(slot) else {
+            return;
+        };
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx >= 0 && (idx as usize) < list.len() {
+            list[idx as usize] = box_str(handle as u32);
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list push number.
+#[wasm_bindgen]
+pub fn jit_vlist_push_num(slot: i32, val: f64) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        if let Some(list) = pool.slot_list_mut(slot) {
+            list.push(box_num(val));
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list push string handle.
+#[wasm_bindgen]
+pub fn jit_vlist_push_str(slot: i32, handle: i32) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        let new_len = pool.strings.len();
+        if new_len > pool.persist_mark {
+            pool.persist_mark = new_len;
+        }
+        if let Some(list) = pool.slot_list_mut(slot) {
+            list.push(box_str(handle as u32));
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list insert number at 1-based index.
+#[wasm_bindgen]
+pub fn jit_vlist_insert_num(slot: i32, idx1: f64, val: f64) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 || !idx1.is_finite() {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        let Some(list) = pool.slot_list_mut(slot) else {
+            return;
+        };
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx >= 0 && (idx as usize) <= list.len() {
+            list.insert(idx as usize, box_num(val));
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list insert string handle at 1-based index.
+#[wasm_bindgen]
+pub fn jit_vlist_insert_str(slot: i32, idx1: f64, handle: i32) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 || !idx1.is_finite() {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        let new_len = pool.strings.len();
+        if new_len > pool.persist_mark {
+            pool.persist_mark = new_len;
+        }
+        let Some(list) = pool.slot_list_mut(slot) else {
+            return;
+        };
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx >= 0 && (idx as usize) <= list.len() {
+            list.insert(idx as usize, box_str(handle as u32));
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list delete at 1-based index.
+#[wasm_bindgen]
+pub fn jit_vlist_delete(slot: i32, idx1: f64) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 || !idx1.is_finite() {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        let Some(list) = pool.slot_list_mut(slot) else {
+            return;
+        };
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx >= 0 && (idx as usize) < list.len() {
+            list.remove(idx as usize);
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list clear (`delete all`).
+#[wasm_bindgen]
+pub fn jit_vlist_delete_all(slot: i32) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        if let Some(list) = pool.slot_list_mut(slot) {
+            list.clear();
+        }
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list length.
+#[wasm_bindgen]
+pub fn jit_vlist_len(slot: i32) -> f64 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return 0.0;
+        }
+        let pool = &*(ACTIVE_STR_POOL_PTR as *const StringPool);
+        pool.slot_list(slot).map(|l| l.len() as f64).unwrap_or(0.0)
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list `item # of (val)` (1-based, 0 if absent).
+#[wasm_bindgen]
+pub fn jit_vlist_index_of_num(slot: i32, val: f64) -> f64 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return 0.0;
+        }
+        let pool = &*(ACTIVE_STR_POOL_PTR as *const StringPool);
+        let Some(list) = pool.slot_list(slot) else {
+            return 0.0;
+        };
+        for (i, &bits) in list.iter().enumerate() {
+            if pool.item_equals_f64(bits, val) {
+                return (i + 1) as f64;
+            }
+        }
+        0.0
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list `item # of (str)` (1-based, 0 if absent).
+#[wasm_bindgen]
+pub fn jit_vlist_index_of_str(slot: i32, handle: i32) -> f64 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return 0.0;
+        }
+        let pool = &*(ACTIVE_STR_POOL_PTR as *const StringPool);
+        let Some(list) = pool.slot_list(slot) else {
+            return 0.0;
+        };
+        let target_h = handle as u32;
+        for (i, &bits) in list.iter().enumerate() {
+            if pool.item_equals_str(bits, target_h) {
+                return (i + 1) as f64;
+            }
+        }
+        0.0
+    }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list `contains (val)` -> 1 or 0.
+#[wasm_bindgen]
+pub fn jit_vlist_contains_num(slot: i32, val: f64) -> i32 {
+    if jit_vlist_index_of_num(slot, val) > 0.0 { 1 } else { 0 }
+}
+
+/// Direct WASM-to-WASM unified NaN-boxed list `contains (str)` -> 1 or 0.
+#[wasm_bindgen]
+pub fn jit_vlist_contains_str(slot: i32, handle: i32) -> i32 {
+    if jit_vlist_index_of_str(slot, handle) > 0.0 { 1 } else { 0 }
+}
+
+/// Backwards-compatible aliases for string list read/push/set.
+#[wasm_bindgen]
+pub fn jit_slist_get(slot: i32, idx1: f64) -> i32 {
+    jit_vlist_get_str(slot, idx1)
+}
+
+#[wasm_bindgen]
+pub fn jit_slist_push(slot: i32, handle: i32) {
+    jit_vlist_push_str(slot, handle);
+}
+
+#[wasm_bindgen]
+pub fn jit_slist_set(slot: i32, idx1: f64, handle: i32) {
+    jit_vlist_set_str(slot, idx1, handle);
 }

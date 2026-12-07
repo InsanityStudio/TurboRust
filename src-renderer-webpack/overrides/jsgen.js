@@ -9,6 +9,7 @@ const {StackOpcode, InputOpcode, InputType} = require('scratch-vm/src/compiler/e
 const oldCompilerCompatibility = require('scratch-vm/src/compiler/old-compiler-compatibility.js');
 const Sampler = require('scratch-vm/src/engine/tw-sampler.js');
 const {tryCompileProcedureToWasm} = require('../editor/gui/turborust-wasm-jit.js');
+const {recordProcTiming} = require('../editor/gui/turborust-diagnostics.js');
 
 // These imports are used by jsdoc comments but eslint doesn't know that
 /* eslint-disable no-unused-vars */
@@ -1323,7 +1324,35 @@ class JSGenerator {
 
         const factory = this.createScriptFactory();
         const fn = jsexecute.scopedEval(factory);
-        const finalFn = wasmWrapper ? wasmWrapper(fn, false) : fn;
+        let finalFn = wasmWrapper ? wasmWrapper(fn, false) : fn;
+
+        if (
+            !wasmWrapper &&
+            this.script &&
+            this.script.isProcedure &&
+            this.script.isWarp &&
+            !this.script.yields &&
+            !this.debug &&
+            !JSGenerator.testingApparatus
+        ) {
+            const jsProcLabel = this.script.procedureCode || this.script.procedureVariant || 'js_proc';
+            const origFactory = finalFn;
+            finalFn = (thread) => {
+                const inner = origFactory(thread);
+                if (typeof inner !== 'function') return inner;
+                return function turborustTimedJsProc () {
+                    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+                    const res = inner.apply(this, arguments);
+                    if (t0 > 0) {
+                        const dt = performance.now() - t0;
+                        if (dt >= 0.5) {
+                            recordProcTiming(jsProcLabel, false, dt);
+                        }
+                    }
+                    return res;
+                };
+            };
+        }
 
         if (this.debug) {
             log.info(`JS: ${this.target.getName()}: compiled ${this.script.procedureCode || 'script'}`, factory);

@@ -30,7 +30,10 @@ pub use spatial::{compute_transforms_batch, SpatialGrid};
 pub use strings::{
     jit_slist_get, jit_slist_push, jit_slist_set, jit_str_contains, jit_str_eq, jit_str_from_f64,
     jit_str_gt, jit_str_join, jit_str_len, jit_str_letter, jit_str_lt, jit_str_to_bool,
-    jit_str_to_f64, StringPool,
+    jit_str_to_f64, jit_vlist_contains_num, jit_vlist_contains_str, jit_vlist_delete,
+    jit_vlist_delete_all, jit_vlist_get_num, jit_vlist_get_str, jit_vlist_index_of_num,
+    jit_vlist_index_of_str, jit_vlist_insert_num, jit_vlist_insert_str, jit_vlist_len,
+    jit_vlist_push_num, jit_vlist_push_str, jit_vlist_set_num, jit_vlist_set_str, StringPool,
 };
 use spatial::QuantizedColorMask;
 
@@ -1468,5 +1471,59 @@ mod tests {
         let dirty = jit_pen_unbind();
         assert_eq!(dirty & 0b111, 0b111);
         assert_eq!(jit_pen_set_xy(1.0, 2.0), 0);
+    }
+
+    #[test]
+    fn nan_boxed_mixed_val_lists_and_v8_jit_opcodes() {
+        let mut pool = StringPool::new();
+        let h_list = pool.alloc_val_list();
+        pool.bind_val_list_slot(0, h_list);
+        let mark_before = pool.mark();
+        let stone = pool.intern("stone");
+        let forty_two = pool.intern("42");
+
+        pool.bind_for_jit();
+        // Push mixed numbers + strings into the same NaN-boxed list
+        jit_vlist_push_num(0, 12.5);
+        jit_vlist_push_str(0, stone as i32);
+        jit_vlist_push_str(0, forty_two as i32);
+        assert_eq!(jit_vlist_len(0), 3.0);
+
+        // Read number as number and as string; read string as string and as number
+        assert_eq!(jit_vlist_get_num(0, 1.0), 12.5);
+        assert_eq!(jit_vlist_get_num(0, 3.0), 42.0);
+        let h1 = jit_vlist_get_str(0, 1.0) as u32;
+        assert_eq!(pool.get(h1), "12.5");
+        let h2 = jit_vlist_get_str(0, 2.0) as u32;
+        assert_eq!(pool.get(h2), "stone");
+
+        // Insert, search (numeric + string), replace, delete
+        jit_vlist_insert_num(0, 2.0, 99.0);
+        assert_eq!(jit_vlist_len(0), 4.0);
+        assert_eq!(jit_vlist_index_of_num(0, 99.0), 2.0);
+        assert_eq!(jit_vlist_index_of_num(0, 42.0), 4.0);
+        assert_eq!(jit_vlist_contains_str(0, stone as i32), 1);
+        jit_vlist_set_num(0, 3.0, -7.0);
+        assert_eq!(jit_vlist_get_num(0, 3.0), -7.0);
+        jit_vlist_delete(0, 1.0);
+        assert_eq!(jit_vlist_len(0), 3.0);
+        pool.unbind_for_jit();
+
+        // reset_to_mark must NOT evict strings referenced by persistent val_lists
+        pool.reset_to_mark(mark_before);
+        assert_eq!(pool.val_list_item_str(h_list, 2), "42");
+        assert!(!pool.val_list_item_is_str(h_list, 0));
+        assert_eq!(pool.val_list_item_num(h_list, 0), 99.0);
+
+        // Compile v8 OP_VLIST_* opcodes into valid WASM module
+        let ir_v8 = vec![
+            0, 1, 1, 0, 0, 0, // 0 params, 1 var, 1 list, 0 repeat, void, 0 strVars
+            0x01, 0, 0, 0xA5, 0, // push const[0] to vlist 0
+            0x01, 0, 0, 0xA3, 0, 0x40, 0, // get_num(const[0]) -> var 0
+            0xAA, 0, 0x40, 0, // vlist_len(0) -> var 0
+            0xA9, 0, // vlist_delete_all(0)
+        ];
+        let wasm_v8 = jit::compile_ir_to_wasm(&ir_v8, &[1.0]).expect("v8 JIT compile should succeed");
+        assert_eq!(&wasm_v8[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     }
 }

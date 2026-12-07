@@ -138,6 +138,19 @@ const OP_SENSING_KEY_PRESSED_STR: u8 = 0x9F;
 const OP_STR_LT: u8 = 0xA0;
 const OP_STR_GT: u8 = 0xA1;
 const OP_EVENT_BROADCAST: u8 = 0xA2;
+// v8 Unified NaN-boxed mixed/string list opcodes
+const OP_VLIST_GET_NUM: u8 = 0xA3;
+const OP_VLIST_SET_NUM: u8 = 0xA4;
+const OP_VLIST_PUSH_NUM: u8 = 0xA5;
+const OP_VLIST_INSERT_NUM: u8 = 0xA6;
+const OP_VLIST_INSERT_STR: u8 = 0xA7;
+const OP_VLIST_DELETE: u8 = 0xA8;
+const OP_VLIST_DELETE_ALL: u8 = 0xA9;
+const OP_VLIST_LEN: u8 = 0xAA;
+const OP_VLIST_INDEX_OF_NUM: u8 = 0xAB;
+const OP_VLIST_INDEX_OF_STR: u8 = 0xAC;
+const OP_VLIST_CONTAINS_NUM: u8 = 0xAD;
+const OP_VLIST_CONTAINS_STR: u8 = 0xAE;
 
 // --- WASM Binary Constants ---
 const VAL_I32: u8 = 0x7F;
@@ -238,6 +251,19 @@ const FN_SCURRENT: u32 = 84;
 const FN_SOFVAR_NUM: u32 = 85;
 const FN_SOFVAR_STR: u32 = 86;
 const FN_BROADCAST: u32 = 87;
+// v8 Unified NaN-boxed mixed/string list imports (88..99):
+const FN_VL_GET_NUM: u32 = 88;
+const FN_VL_SET_NUM: u32 = 89;
+const FN_VL_PUSH_NUM: u32 = 90;
+const FN_VL_INS_NUM: u32 = 91;
+const FN_VL_INS_STR: u32 = 92;
+const FN_VL_DEL: u32 = 93;
+const FN_VL_DEL_ALL: u32 = 94;
+const FN_VL_LEN: u32 = 95;
+const FN_VL_IDX_NUM: u32 = 96;
+const FN_VL_IDX_STR: u32 = 97;
+const FN_VL_CONT_NUM: u32 = 98;
+const FN_VL_CONT_STR: u32 = 99;
 
 fn write_uleb(out: &mut Vec<u8>, mut val: u32) {
     loop {
@@ -1128,6 +1154,144 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
             OP_SENSING_OF_VAR_NUM => emit_call(&mut body, FN_SOFVAR_NUM),
             OP_SENSING_OF_VAR_STR => emit_call(&mut body, FN_SOFVAR_STR),
             OP_EVENT_BROADCAST => emit_call(&mut body, FN_BROADCAST),
+            // --- v8 Unified NaN-boxed mixed/string lists ---
+            OP_VLIST_GET_NUM => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_GET_NUM".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_VL_GET_NUM);
+            }
+            OP_VLIST_SET_NUM => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_SET_NUM".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                // Stack: [idx1_f64, val_f64]
+                emit_local_set(&mut body, tmp_f64_b);
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_local_get(&mut body, tmp_f64_b);
+                emit_call(&mut body, FN_VL_SET_NUM);
+            }
+            OP_VLIST_PUSH_NUM => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_PUSH_NUM".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_VL_PUSH_NUM);
+            }
+            OP_VLIST_INSERT_NUM => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_INSERT_NUM".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                // Stack: [idx1_f64, val_f64]
+                emit_local_set(&mut body, tmp_f64_b);
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_local_get(&mut body, tmp_f64_b);
+                emit_call(&mut body, FN_VL_INS_NUM);
+            }
+            OP_VLIST_INSERT_STR => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_INSERT_STR".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                // Stack: [idx1_f64, handle_i32]
+                emit_local_set(&mut body, tmp_i32_idx);
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_local_get(&mut body, tmp_i32_idx);
+                emit_call(&mut body, FN_VL_INS_STR);
+            }
+            OP_VLIST_DELETE => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_DELETE".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_VL_DEL);
+            }
+            OP_VLIST_DELETE_ALL => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_DELETE_ALL".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_i32_const(&mut body, list_slot);
+                emit_call(&mut body, FN_VL_DEL_ALL);
+            }
+            OP_VLIST_LEN => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_LEN".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_i32_const(&mut body, list_slot);
+                emit_call(&mut body, FN_VL_LEN);
+            }
+            OP_VLIST_INDEX_OF_NUM => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_INDEX_OF_NUM".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_VL_IDX_NUM);
+            }
+            OP_VLIST_INDEX_OF_STR => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_INDEX_OF_STR".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_local_set(&mut body, tmp_i32_idx);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_i32_idx);
+                emit_call(&mut body, FN_VL_IDX_STR);
+            }
+            OP_VLIST_CONTAINS_NUM => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_CONTAINS_NUM".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_VL_CONT_NUM);
+            }
+            OP_VLIST_CONTAINS_STR => {
+                if pc >= ir.len() {
+                    return Err("Truncated OP_VLIST_CONTAINS_STR".to_string());
+                }
+                let list_slot = ir[pc] as i32;
+                pc += 1;
+                emit_local_set(&mut body, tmp_i32_idx);
+                emit_i32_const(&mut body, list_slot);
+                emit_local_get(&mut body, tmp_i32_idx);
+                emit_call(&mut body, FN_VL_CONT_STR);
+            }
             OP_RETURN_VOID => {
                 emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
                 if has_return {
@@ -1341,6 +1505,19 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
         ("sofvarn", 20),
         ("sofvars", 15),
         ("ebcast", 4),
+        // v8 Unified NaN-boxed mixed/string lists (88..99)
+        ("vlgetn", 5),
+        ("vlsetn", 3),
+        ("vlpushn", 2),
+        ("vlinsn", 3),
+        ("vlinss", 18),
+        ("vldel", 2),
+        ("vldelall", 4),
+        ("vllen", 16),
+        ("vlidxn", 5),
+        ("vlidxs", 20),
+        ("vlcontn", 6),
+        ("vlconts", 15),
     ];
     let mut import_sec = Vec::new();
     write_uleb(&mut import_sec, 1 + imports.len() as u32);
