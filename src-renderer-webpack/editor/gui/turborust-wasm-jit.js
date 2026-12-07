@@ -2707,7 +2707,110 @@ export const scheduleIdlePrecompile = (vm) => {
     }, 350);
 };
 
+const outlinedLoopFactories = [];
+const LOOP_FALLBACK_SENTINEL = Symbol('tr_loop_fallback');
+const loopFallbackFactory = () => () => LOOP_FALLBACK_SENTINEL;
+
+const stackHasControlFlowExit = (stack) => {
+    if (!stack || !Array.isArray(stack.blocks)) return false;
+    const blocks = stack.blocks;
+    for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (!b) continue;
+        if (
+            b.opcode === StackOpcode.CONTROL_STOP_SCRIPT ||
+            b.opcode === StackOpcode.CONTROL_STOP_ALL ||
+            b.opcode === StackOpcode.PROCEDURE_RETURN
+        ) {
+            return true;
+        }
+        const inp = b.inputs;
+        if (!inp) continue;
+        if (inp.do && stackHasControlFlowExit(inp.do)) return true;
+        if (inp.whenTrue && stackHasControlFlowExit(inp.whenTrue)) return true;
+        if (inp.whenFalse && stackHasControlFlowExit(inp.whenFalse)) return true;
+    }
+    return false;
+};
+
+/**
+ * Attempts to outline a single pure-numeric warp loop (`CONTROL_REPEAT`,
+ * `CONTROL_FOR`, or `CONTROL_WHILE`) inside an otherwise-JS procedure or hat
+ * script into a standalone native WASM kernel.
+ *
+ * Returns a non-negative integer `loopId` for `runWasmLoop(thread, loopId)`,
+ * or `-1` if ineligible.
+ */
+export const tryCompileLoopBlockToWasm = (loopBlock, irProcedures = null, label = 'loop') => {
+    if (!fastLists.isWasmReady() || !loopBlock) return -1;
+    const op = loopBlock.opcode;
+    if (
+        op !== StackOpcode.CONTROL_REPEAT &&
+        op !== StackOpcode.CONTROL_FOR &&
+        op !== StackOpcode.CONTROL_WHILE
+    ) {
+        return -1;
+    }
+    const inp = loopBlock.inputs;
+    if (!inp || !inp.do || !Array.isArray(inp.do.blocks) || inp.do.blocks.length === 0) {
+        return -1;
+    }
+    // Skip tiny constant-count repeat loops (< 8 iterations) where V8 inline beats WASM call overhead
+    if (
+        op === StackOpcode.CONTROL_REPEAT &&
+        inp.times &&
+        inp.times.opcode === InputOpcode.CONSTANT &&
+        typeof inp.times.inputs.value === 'number' &&
+        inp.times.inputs.value < 8
+    ) {
+        return -1;
+    }
+    // Reject loops that can return early from the enclosing JS script
+    if (stackHasControlFlowExit(inp.do)) {
+        return -1;
+    }
+
+    const syntheticScript = {
+        isProcedure: true,
+        yields: false,
+        arguments: [],
+        return: false,
+        procedureCode: `[loop] ${label}`,
+        procedureVariant: null,
+        stack: {blocks: [loopBlock]}
+    };
+    const wasmWrapper = tryCompileProcedureToWasm(syntheticScript, irProcedures, null);
+    if (!wasmWrapper) return -1;
+
+    const threadFactory = wasmWrapper(loopFallbackFactory, false);
+    const loopId = outlinedLoopFactories.length;
+    outlinedLoopFactories.push(threadFactory);
+    return loopId;
+};
+
+/**
+ * Executes an outlined pure-numeric WASM loop for `thread`.
+ * Returns `true` if WASM ran cleanly, or `false` if JS should run the fallback loop.
+ */
+export const runWasmLoop = (thread, loopId) => {
+    let cache = thread._trLoopFns;
+    if (!cache) {
+        cache = [];
+        thread._trLoopFns = cache;
+    }
+    let fn = cache[loopId];
+    if (!fn) {
+        const factory = outlinedLoopFactories[loopId];
+        if (!factory) return false;
+        fn = factory(thread);
+        cache[loopId] = fn;
+    }
+    return fn() !== LOOP_FALLBACK_SENTINEL;
+};
+
 export default {
     tryCompileProcedureToWasm,
+    tryCompileLoopBlockToWasm,
+    runWasmLoop,
     scheduleIdlePrecompile
 };

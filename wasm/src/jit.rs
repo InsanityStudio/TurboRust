@@ -364,22 +364,123 @@ fn emit_reload_list_meta(code: &mut Vec<u8>, lists_ptr_local: u32, list_base_loc
     emit_local_set(code, len_loc);
 }
 
-fn emit_flush_vars(code: &mut Vec<u8>, vars_ptr_local: u32, var_base_local: u32, num_vars: u32) {
+fn emit_flush_vars_masked(
+    code: &mut Vec<u8>,
+    vars_ptr_local: u32,
+    var_base_local: u32,
+    num_vars: u32,
+    mask: &[bool; 256],
+) {
     for i in 0..num_vars {
-        emit_local_get(code, vars_ptr_local);
-        emit_local_get(code, var_base_local + i);
-        emit_f64_store(code, i * 8);
+        if mask[i as usize] {
+            emit_local_get(code, vars_ptr_local);
+            emit_local_get(code, var_base_local + i);
+            emit_f64_store(code, i * 8);
+        }
     }
 }
 
 const NUM_HOST_IMPORTS: u32 = 100;
 
-fn emit_load_vars(code: &mut Vec<u8>, vars_ptr_local: u32, var_base_local: u32, num_vars: u32) {
+fn emit_load_vars_masked(
+    code: &mut Vec<u8>,
+    vars_ptr_local: u32,
+    var_base_local: u32,
+    num_vars: u32,
+    mask: &[bool; 256],
+) {
     for i in 0..num_vars {
-        emit_local_get(code, vars_ptr_local);
-        emit_f64_load(code, i * 8);
-        emit_local_set(code, var_base_local + i);
+        if mask[i as usize] {
+            emit_local_get(code, vars_ptr_local);
+            emit_f64_load(code, i * 8);
+            emit_local_set(code, var_base_local + i);
+        }
     }
+}
+
+/// Pre-scan IR stream to identify which variables are read/written and which lists are
+/// touched by this function, so multi-function sprite modules only flush/reload the
+/// exact sparse subset of variables & lists used by each procedure.
+fn scan_used_vars_and_lists(
+    ir: &[u8],
+    num_vars: u32,
+    num_lists: u32,
+) -> ([bool; 256], [bool; 256], [bool; 64]) {
+    let mut var_used = [false; 256];
+    let mut var_written = [false; 256];
+    let mut list_used = [false; 64];
+    let mut pc = 6usize;
+    let mut ok = true;
+
+    while pc < ir.len() {
+        let op = ir[pc];
+        pc += 1;
+        match op {
+            OP_CONST | OP_STR_CONST | OP_SENSING_KEY_PRESSED => {
+                if pc + 2 > ir.len() { ok = false; break; }
+                pc += 2;
+            }
+            OP_GET_VAR => {
+                if pc >= ir.len() { ok = false; break; }
+                var_used[ir[pc] as usize] = true;
+                pc += 1;
+            }
+            OP_SET_VAR => {
+                if pc >= ir.len() { ok = false; break; }
+                let idx = ir[pc] as usize;
+                var_used[idx] = true;
+                var_written[idx] = true;
+                pc += 1;
+            }
+            OP_LIST_GET | OP_LIST_LEN | OP_LIST_INDEX_OF | OP_LIST_CONTAINS |
+            OP_LIST_REPLACE | OP_LIST_PUSH | OP_LIST_DELETE | OP_LIST_INSERT |
+            OP_LIST_DELETE_ALL => {
+                if pc >= ir.len() { ok = false; break; }
+                let li = ir[pc] as usize;
+                if li < 64 { list_used[li] = true; }
+                pc += 1;
+            }
+            OP_GET_PARAM | OP_BOOL_CONST | OP_REPEAT_BEGIN | OP_REPEAT_END |
+            OP_LOOKS_SET_EFFECT | OP_LOOKS_CHANGE_EFFECT | OP_PEN_SET_PARAM |
+            OP_PEN_CHANGE_PARAM | OP_SENSING_CURRENT | OP_STR_GET_VAR |
+            OP_STR_SET_VAR | OP_LIST_GET_STR | OP_LIST_PUSH_STR |
+            OP_LIST_REPLACE_STR | OP_VLIST_GET_NUM | OP_VLIST_SET_NUM |
+            OP_VLIST_PUSH_NUM | OP_VLIST_INSERT_NUM | OP_VLIST_INSERT_STR |
+            OP_VLIST_DELETE | OP_VLIST_DELETE_ALL | OP_VLIST_LEN |
+            OP_VLIST_INDEX_OF_NUM | OP_VLIST_INDEX_OF_STR |
+            OP_VLIST_CONTAINS_NUM | OP_VLIST_CONTAINS_STR => {
+                if pc >= ir.len() { ok = false; break; }
+                pc += 1;
+            }
+            OP_CALL_PROC => {
+                if pc + 2 > ir.len() { ok = false; break; }
+                pc += 2;
+            }
+            OP_CALL_LOCAL_FN => {
+                if pc + 3 > ir.len() { ok = false; break; }
+                pc += 3;
+            }
+            // All 0-operand opcodes
+            0x10..=0x28 | 0x50..=0x52 | 0x55..=0x59 | 0x60..=0x6D | 0x6F |
+            0x70..=0x79 | 0x80..=0x84 | 0x86..=0x87 | 0x8A..=0x8C |
+            0x8E..=0x8F | 0x93..=0x99 | 0x9D..=0xA2 => {}
+            _ => {
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if !ok {
+        for i in 0..(num_vars as usize).min(256) {
+            var_used[i] = true;
+            var_written[i] = true;
+        }
+        for i in 0..(num_lists as usize).min(64) {
+            list_used[i] = true;
+        }
+    }
+    (var_used, var_written, list_used)
 }
 
 /// Compile a single procedure's IR stream into a WASM Code-section function body.
@@ -402,6 +503,7 @@ fn compile_fn_body(
         return Err("IR header counts exceed JIT limits".to_string());
     }
 
+    let (var_used, var_written, list_used) = scan_used_vars_and_lists(ir, num_vars, num_lists);
     let has_local_calls = !local_fn_sigs.is_empty();
     let call_arg_slots = if has_local_calls { 32u32 } else { 0u32 };
 
@@ -432,16 +534,12 @@ fn compile_fn_body(
     write_uleb(&mut body, total_i32_locals);
     body.push(VAL_I32);
 
-    // Prologue: load Scratch numeric variables from `vars_ptr` into WASM locals
-    for i in 0..num_vars {
-        emit_local_get(&mut body, vars_ptr_local);
-        emit_f64_load(&mut body, i * 8);
-        emit_local_set(&mut body, var_base_local + i);
-    }
-
-    // Prologue: load list `(ptr, len)` pairs from `lists_ptr` into WASM locals
+    // Prologue: sparsely load only the Scratch variables & lists touched by this function
+    emit_load_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_used);
     for i in 0..num_lists {
-        emit_reload_list_meta(&mut body, lists_ptr_local, list_base_local, i);
+        if list_used[i as usize] {
+            emit_reload_list_meta(&mut body, lists_ptr_local, list_base_local, i);
+        }
     }
 
     // Translate IR stream
@@ -964,19 +1062,17 @@ fn compile_fn_body(
                     emit_local_get(&mut body, tmp_f64_a);
                     emit_f64_store(&mut body, (num_vars + k as u32) * 8);
                 }
-                // Flush cached Scratch variables before calling child procedure
-                emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+                // Flush only variables written by this function before calling child procedure
+                emit_flush_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_written);
                 emit_i32_const(&mut body, call_slot);
                 emit_i32_const(&mut body, argc as i32);
                 emit_call(&mut body, FN_CALL_PROC);
-                // Reload variables and list metadata after child procedure returns
-                for i in 0..num_vars {
-                    emit_local_get(&mut body, vars_ptr_local);
-                    emit_f64_load(&mut body, i * 8);
-                    emit_local_set(&mut body, var_base_local + i);
-                }
+                // Reload only variables and list metadata used by this function after child procedure returns
+                emit_load_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_used);
                 for i in 0..num_lists {
-                    emit_reload_list_meta(&mut body, lists_ptr_local, list_base_local, i);
+                    if list_used[i as usize] {
+                        emit_reload_list_meta(&mut body, lists_ptr_local, list_base_local, i);
+                    }
                 }
             }
             // --- v3 Looks opcodes ---
@@ -1317,8 +1413,8 @@ fn compile_fn_body(
                 for j in (0..argc).rev() {
                     emit_local_set(&mut body, call_arg_base + j);
                 }
-                // Flush cached vars to linear memory before native intra-module call
-                emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+                // Flush only written vars to linear memory before native intra-module call
+                emit_flush_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_written);
                 emit_local_get(&mut body, vars_ptr_local);
                 emit_local_get(&mut body, lists_ptr_local);
                 for j in 0..argc {
@@ -1328,14 +1424,16 @@ fn compile_fn_body(
                 if callee_has_ret {
                     body.push(0x1A); // drop unused return value
                 }
-                // Reload cached vars and list metadata after callee returns
-                emit_load_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+                // Reload only used vars and list metadata after callee returns
+                emit_load_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_used);
                 for li in 0..num_lists {
-                    emit_reload_list_meta(&mut body, lists_ptr_local, list_base_local, li);
+                    if list_used[li as usize] {
+                        emit_reload_list_meta(&mut body, lists_ptr_local, list_base_local, li);
+                    }
                 }
             }
             OP_RETURN_VOID => {
-                emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+                emit_flush_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_written);
                 if has_return {
                     emit_f64_const(&mut body, 0.0);
                 }
@@ -1343,7 +1441,7 @@ fn compile_fn_body(
             }
             OP_RETURN_F64 => {
                 emit_local_set(&mut body, tmp_ret);
-                emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+                emit_flush_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_written);
                 if has_return {
                     emit_local_get(&mut body, tmp_ret);
                 }
@@ -1359,9 +1457,9 @@ fn compile_fn_body(
         return Err(format!("Unclosed control blocks (depth={control_depth})"));
     }
 
-    // Epilogue: flush all cached variables back to linear memory
+    // Epilogue: flush only written variables back to linear memory
     let _ = tmp_i32_idx;
-    emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
+    emit_flush_vars_masked(&mut body, vars_ptr_local, var_base_local, num_vars, &var_written);
     if has_return {
         emit_f64_const(&mut body, 0.0);
     }

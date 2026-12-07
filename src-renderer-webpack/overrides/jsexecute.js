@@ -17,6 +17,8 @@ const RETIRE_MAGIC = 1;
 
 const wasmListsModule = require('../editor/gui/turborust-wasm-lists.js');
 const fastLists = wasmListsModule.default || wasmListsModule;
+const wasmJitModule = require('../editor/gui/turborust-wasm-jit.js');
+const wasmJit = wasmJitModule.default || wasmJitModule;
 
 const globalState = {
     Timer: require('scratch-vm/src/util/timer'),
@@ -24,6 +26,7 @@ const globalState = {
     log: require('scratch-vm/src/util/log'),
     blockUtility: require('scratch-vm/src/compiler/compat-block-utility'),
     fastLists,
+    runWasmLoop: wasmJit.runWasmLoop,
     /** @type{import("../engine/thread")?} */
     thread: null
 };
@@ -469,20 +472,35 @@ runtimeFunctions.listReplace = `const listReplace = (list, idx, value) => global
  */
 runtimeFunctions.listInsert = `const listInsert = (list, idx, value) => globalState.fastLists.listInsert(list, idx, value)`;
 
+runtimeFunctions.runWasmLoop = `const runWasmLoop = (id) => globalState.runWasmLoop(globalState.thread, id)`;
+
 runtimeFunctions.fastPenSetXY = `const fastPenSetXY = (t, nx, ny) => {
   if (!t.visible && !t.isStage && !t.dragging && !t.interpolationData) {
     if (nx !== nx) nx = 0;
     if (ny !== ny) ny = 0;
     const rt = t.runtime;
     const pen = rt.ext_pen;
-    const ps = pen && pen._penSkinId >= 0 ? pen._getPenState(t) : null;
+    const skinId = pen ? pen._penSkinId : -1;
+    const ps = skinId >= 0 ? (t._trPenState || (t._trPenState = pen._getPenState(t))) : null;
     if (ps && ps.penDown) {
       const fencing = rt.runtimeOptions && rt.runtimeOptions.fencing;
       const sw = (rt.stageWidth || 480) * 0.5;
       const sh = (rt.stageHeight || 360) * 0.5;
       if (!fencing || (nx >= -sw && nx <= sw && ny >= -sh && ny <= sh)) {
-        const skin = rt.renderer && rt.renderer._allSkins && rt.renderer._allSkins[pen._penSkinId];
-        const wp = skin && skin._ensureWasmPenRegion ? skin._ensureWasmPenRegion() : null;
+        let skin = pen._trPenSkin;
+        if (!skin || pen._trPenSkinId !== skinId) {
+          skin = rt.renderer && rt.renderer._allSkins && rt.renderer._allSkins[skinId];
+          pen._trPenSkin = skin;
+          pen._trPenSkinId = skinId;
+        }
+        let wp = skin && skin._wasmPen;
+        if (wp) {
+          if (skin._renderer._regionId !== skin._lineOnBufferDrawRegionId) {
+            skin._renderer.enterDrawRegion(skin._lineOnBufferDrawRegionId);
+          }
+        } else if (skin && skin._ensureWasmPenRegion) {
+          wp = skin._ensureWasmPenRegion();
+        }
         if (wp) {
           const ox = t.x;
           const oy = t.y;
@@ -510,54 +528,51 @@ runtimeFunctions.fastPenSetXY = `const fastPenSetXY = (t, nx, ny) => {
 runtimeFunctions.fastPenSetColor = `const fastPenSetColor = (t, col) => {
   const pen = t.runtime.ext_pen;
   if (!pen) return;
-  if (typeof col === 'number' && Number.isFinite(col)) {
-    const ps = pen._getPenState(t);
-    if (ps) {
-      const c = col | 0;
-      if (ps._trLastRgb === c && ps._trLastRgbValid) return;
-      const a = (c >>> 24) & 0xFF;
-      const r = (c >>> 16) & 0xFF;
-      const g = (c >>> 8) & 0xFF;
-      const b = c & 0xFF;
-      const rf = r / 255;
-      const gf = g / 255;
-      const bf = b / 255;
-      const af = a === 0 ? 1 : a / 255;
-      const c4 = ps.penAttributes.color4f;
-      c4[0] = rf;
-      c4[1] = gf;
-      c4[2] = bf;
-      c4[3] = af;
-      const max = rf > gf ? (rf > bf ? rf : bf) : (gf > bf ? gf : bf);
-      const min = rf < gf ? (rf < bf ? rf : bf) : (gf < bf ? gf : bf);
-      const d = max - min;
-      let h = 0;
-      if (d !== 0) {
-        if (max === rf) h = ((gf - bf) / d + (gf < bf ? 6 : 0)) / 6;
-        else if (max === gf) h = ((bf - rf) / d + 2) / 6;
-        else h = ((rf - gf) / d + 4) / 6;
-      }
-      const cv = ps.colorVars;
-      if (cv) {
-        cv.color = h * 100;
-        cv.saturation = max === 0 ? 0 : (d / max) * 100;
-        cv.brightness = max * 100;
-        cv.transparency = (1 - af) * 100;
-      }
-      ps._trLastRgb = c;
-      ps._trLastRgbValid = true;
-      return;
+  const ps = t._trPenState || (pen._getPenState ? (t._trPenState = pen._getPenState(t)) : null);
+  if (typeof col === 'number' && Number.isFinite(col) && ps) {
+    const c = col | 0;
+    if (ps._trLastRgb === c && ps._trLastRgbValid) return;
+    const a = (c >>> 24) & 0xFF;
+    const r = (c >>> 16) & 0xFF;
+    const g = (c >>> 8) & 0xFF;
+    const b = c & 0xFF;
+    const rf = r / 255;
+    const gf = g / 255;
+    const bf = b / 255;
+    const af = a === 0 ? 1 : a / 255;
+    const c4 = ps.penAttributes.color4f;
+    c4[0] = rf;
+    c4[1] = gf;
+    c4[2] = bf;
+    c4[3] = af;
+    const max = rf > gf ? (rf > bf ? rf : bf) : (gf > bf ? gf : bf);
+    const min = rf < gf ? (rf < bf ? rf : bf) : (gf < bf ? gf : bf);
+    const d = max - min;
+    let h = 0;
+    if (d !== 0) {
+      if (max === rf) h = ((gf - bf) / d + (gf < bf ? 6 : 0)) / 6;
+      else if (max === gf) h = ((bf - rf) / d + 2) / 6;
+      else h = ((rf - gf) / d + 4) / 6;
     }
+    const cv = ps.colorVars;
+    if (cv) {
+      cv.color = h * 100;
+      cv.saturation = max === 0 ? 0 : (d / max) * 100;
+      cv.brightness = max * 100;
+      cv.transparency = (1 - af) * 100;
+    }
+    ps._trLastRgb = c;
+    ps._trLastRgbValid = true;
+    return;
   }
-  const ps2 = pen._getPenState ? pen._getPenState(t) : null;
-  if (ps2) ps2._trLastRgbValid = false;
+  if (ps) ps._trLastRgbValid = false;
   pen._setPenColorToColor(col, t);
 }`;
 
 runtimeFunctions.fastPenSetSize = `const fastPenSetSize = (t, sz) => {
   const pen = t.runtime.ext_pen;
   if (!pen) return;
-  const ps = pen._getPenState(t);
+  const ps = t._trPenState || (pen._getPenState ? (t._trPenState = pen._getPenState(t)) : null);
   if (ps) {
     let d = +sz;
     if (d !== d || d < 1) d = 1;

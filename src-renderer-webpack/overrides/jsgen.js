@@ -8,7 +8,7 @@ const environment = require('scratch-vm/src/compiler/environment');
 const {StackOpcode, InputOpcode, InputType} = require('scratch-vm/src/compiler/enums.js');
 const oldCompilerCompatibility = require('scratch-vm/src/compiler/old-compiler-compatibility.js');
 const Sampler = require('scratch-vm/src/engine/tw-sampler.js');
-const {tryCompileProcedureToWasm} = require('../editor/gui/turborust-wasm-jit.js');
+const {tryCompileProcedureToWasm, tryCompileLoopBlockToWasm} = require('../editor/gui/turborust-wasm-jit.js');
 
 // These imports are used by jsdoc comments but eslint doesn't know that
 /* eslint-disable no-unused-vars */
@@ -648,6 +648,10 @@ class JSGenerator {
             this.source += '}\n';
             break;
         case StackOpcode.CONTROL_FOR: {
+            const loopId = this.tryOutlineLoop(block);
+            if (loopId >= 0) {
+                this.source += `if (!runWasmLoop(${loopId})) {\n`;
+            }
             const index = this.localVariables.next();
             this.source += `var ${index} = 0; `;
             this.source += `while (${index} < ${this.descendInput(node.count)}) { `;
@@ -656,6 +660,9 @@ class JSGenerator {
             this.descendStack(node.do, new Frame(true));
             this.yieldLoop();
             this.source += '}\n';
+            if (loopId >= 0) {
+                this.source += '}\n';
+            }
             break;
         }
         case StackOpcode.CONTROL_IF_ELSE:
@@ -670,6 +677,10 @@ class JSGenerator {
             this.source += `}\n`;
             break;
         case StackOpcode.CONTROL_REPEAT: {
+            const loopId = this.tryOutlineLoop(block);
+            if (loopId >= 0) {
+                this.source += `if (!runWasmLoop(${loopId})) {\n`;
+            }
             const i = this.localVariables.next();
             if (node.times.isAlwaysType(InputType.NUMBER_INT | InputType.NUMBER_INF)) {
                 this.source += `for (var ${i} = ${this.descendInput(node.times)}; ${i} > 0; ${i}--) {\n`;
@@ -679,6 +690,9 @@ class JSGenerator {
             this.descendStack(node.do, new Frame(true));
             this.yieldLoop();
             this.source += `}\n`;
+            if (loopId >= 0) {
+                this.source += '}\n';
+            }
             break;
         }
         case StackOpcode.CONTROL_STOP_ALL:
@@ -710,7 +724,11 @@ class JSGenerator {
             this.source += `}\n`;
             break;
         }
-        case StackOpcode.CONTROL_WHILE:
+        case StackOpcode.CONTROL_WHILE: {
+            const loopId = !node.warpTimer ? this.tryOutlineLoop(block) : -1;
+            if (loopId >= 0) {
+                this.source += `if (!runWasmLoop(${loopId})) {\n`;
+            }
             this.source += `while (${this.descendInput(node.condition)}) {\n`;
             this.descendStack(node.do, new Frame(true));
             if (node.warpTimer) {
@@ -722,7 +740,11 @@ class JSGenerator {
                 this.yieldLoop();
             }
             this.source += `}\n`;
+            if (loopId >= 0) {
+                this.source += '}\n';
+            }
             break;
+        }
         case StackOpcode.CONTROL_CLEAR_COUNTER:
             this.source += 'runtime.ext_scratch3_control._counter = 0;\n';
             break;
@@ -1287,6 +1309,26 @@ class JSGenerator {
     }
 
     /**
+     * TurboRust: Attempt to outline an outermost pure-numeric warp loop inside an
+     * otherwise-JS procedure or hat script into a standalone native WASM kernel.
+     * @param {IntermediateStackBlock} block The loop block.
+     * @returns {number} Outlined loop ID, or -1 if ineligible.
+     */
+    tryOutlineLoop (block) {
+        if (
+            !this.isWarp ||
+            this._skipLoopOutlining ||
+            this.debug ||
+            JSGenerator.testingApparatus ||
+            this.frames.some(f => f.isLoop)
+        ) {
+            return -1;
+        }
+        const label = `${this.target && this.target.getName ? this.target.getName() : 'sprite'}:${this.script.procedureCode || this.script.topBlockId || 'script'}`;
+        return tryCompileLoopBlockToWasm(block, this.ir && this.ir.procedures, label);
+    }
+
+    /**
      * Compile this script.
      * @returns {Function} The factory function for the script.
      */
@@ -1304,6 +1346,7 @@ class JSGenerator {
             let cachedJsFactory = null;
             const getJsFactory = () => {
                 if (!cachedJsFactory) {
+                    this._skipLoopOutlining = true;
                     if (this.script.stack) {
                         this.descendStack(this.script.stack, new Frame(false));
                     }
