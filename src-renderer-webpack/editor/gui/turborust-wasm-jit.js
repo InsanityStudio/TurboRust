@@ -292,14 +292,42 @@ const describeStringInputReason = (input) => {
     return String(op);
 };
 
+const isEmptyStrConst = (inp) => Boolean(
+    inp && inp.opcode === InputOpcode.CONSTANT && inp.inputs && inp.inputs.value === ''
+);
+
+const isNonNumericStrConst = (inp) => Boolean(
+    inp && inp.opcode === InputOpcode.CONSTANT && inp.inputs && typeof inp.inputs.value === 'string' && isStringProducingInput(inp)
+);
+
+const collectWrittenVars = (stack, out = new Set()) => {
+    if (!stack || !Array.isArray(stack.blocks)) return out;
+    for (let i = 0; i < stack.blocks.length; i++) {
+        const b = stack.blocks[i];
+        if (!b || !b.inputs) continue;
+        const op = b.opcode;
+        const n = b.inputs;
+        if ((op === StackOpcode.VAR_SET || op === StackOpcode.CONTROL_FOR) && n.variable) {
+            out.add(varKey(n.variable));
+        }
+        if (n.do && n.do.blocks) collectWrittenVars(n.do, out);
+        if (n.whenTrue && n.whenTrue.blocks) collectWrittenVars(n.whenTrue, out);
+        if (n.whenFalse && n.whenFalse.blocks) collectWrittenVars(n.whenFalse, out);
+    }
+    return out;
+};
+
 /**
  * Pre-scans a procedure's IR stack to find which Scratch variables ever interact with
- * string expressions, so pure numeric variables stay in fast `f64` WASM registers while
- * string/mixed variables route cleanly through the Rust `StringPool`.
+ * true string expressions (`join`, `letter of`, non-empty `set`, etc.), while hoisting
+ * read-only `var = "const"` checks and `set/eq ""` empty-string checks into zero-overhead
+ * numeric WASM slots (no StringPool needed!).
  */
-const scanStringVars = (stack) => {
+const scanStringVars = (stack, externalWrittenVars = null) => {
     const strVars = new Set();
+    const emptyTrackedVars = new Set();
     const reasons = new Set();
+    const writtenVars = externalWrittenVars || collectWrittenVars(stack);
     const addStrVar = (variable, reason) => {
         strVars.add(varKey(variable));
         if (reason) reasons.add(reason);
@@ -332,6 +360,28 @@ const scanStringVars = (stack) => {
             return;
         }
         if (op === InputOpcode.OP_EQUALS) {
+            const leftIsVar = n.left && n.left.opcode === InputOpcode.VAR_GET && n.left.inputs && n.left.inputs.variable;
+            const rightIsVar = n.right && n.right.opcode === InputOpcode.VAR_GET && n.right.inputs && n.right.inputs.variable;
+            if (leftIsVar && isNonNumericStrConst(n.right)) {
+                const vk = varKey(n.left.inputs.variable);
+                if (isEmptyStrConst(n.right)) {
+                    if (writtenVars.has(vk)) emptyTrackedVars.add(vk);
+                    return;
+                }
+                if (!writtenVars.has(vk)) {
+                    return; // Hoisted as read-only eq_const boolean!
+                }
+            }
+            if (rightIsVar && isNonNumericStrConst(n.left)) {
+                const vk = varKey(n.right.inputs.variable);
+                if (isEmptyStrConst(n.left)) {
+                    if (writtenVars.has(vk)) emptyTrackedVars.add(vk);
+                    return;
+                }
+                if (!writtenVars.has(vk)) {
+                    return; // Hoisted as read-only eq_const boolean!
+                }
+            }
             const leftStr = isStringProducingInput(n.left);
             const rightStr = isStringProducingInput(n.right);
             const anyStr = leftStr || rightStr;
@@ -359,6 +409,10 @@ const scanStringVars = (stack) => {
             const op = b.opcode;
             const n = b.inputs;
             if (op === StackOpcode.VAR_SET && n.variable) {
+                if (isEmptyStrConst(n.value)) {
+                    emptyTrackedVars.add(varKey(n.variable));
+                    continue;
+                }
                 const isStrVal = isStringProducingInput(n.value);
                 if (isStrVal) {
                     addStrVar(n.variable, `set:${describeStringInputReason(n.value)}`);
@@ -389,6 +443,8 @@ const scanStringVars = (stack) => {
     };
     walkStack(stack);
     strVars._reasons = reasons;
+    strVars._emptyTracked = emptyTrackedVars;
+    strVars._writtenVars = writtenVars;
     return strVars;
 };
 
@@ -477,6 +533,8 @@ class IrEncoder {
         this.mixedValListKeys = null;
         this.inlineArgStack = [];
         this.inlineVariantSet = new Set();
+        this.emptyTrackedVars = new Set();
+        this.writtenVarKeys = new Set();
     }
 
     fail (reason = '') {
@@ -558,6 +616,47 @@ class IrEncoder {
             if (this.vars.length >= 246) return (this.fail('max_vars'), 0);
             slot = this.vars.length;
             this.vars.push({scope: variable.scope, id: variable.id, name: variable.name});
+            this.varMap.set(key, slot);
+        }
+        return slot;
+    }
+
+    getHoistedEqSlot (variable, targetLower) {
+        if (!variable || !variable.id || variable.isCloud) return (this.fail('cloud_or_bad_var'), 0);
+        const key = `__tr_eq:${varKey(variable)}:${targetLower}`;
+        let slot = this.varMap.get(key);
+        if (slot === undefined) {
+            if (this.vars.length >= 246) return (this.fail('max_vars'), 0);
+            slot = this.vars.length;
+            this.vars.push({
+                scope: variable.scope,
+                id: variable.id,
+                name: variable.name,
+                trKind: 'eq_const',
+                targetLower
+            });
+            this.varMap.set(key, slot);
+        }
+        return slot;
+    }
+
+    getEmptyFlagSlot (variable) {
+        if (!variable || !variable.id || variable.isCloud) return (this.fail('cloud_or_bad_var'), 0);
+        const valSlot = this.getVarSlot(variable);
+        if (this.failed) return 0;
+        this.vars[valSlot].hasEmptyFlag = true;
+        const key = `__tr_empty:${varKey(variable)}`;
+        let slot = this.varMap.get(key);
+        if (slot === undefined) {
+            if (this.vars.length >= 246) return (this.fail('max_vars'), 0);
+            slot = this.vars.length;
+            this.vars.push({
+                scope: variable.scope,
+                id: variable.id,
+                name: variable.name,
+                trKind: 'is_empty',
+                valSlot
+            });
             this.varMap.set(key, slot);
         }
         return slot;
@@ -1009,12 +1108,76 @@ class IrEncoder {
             }
             return this.emitString(node.left) && this.emitString(node.right) && (this.bytes.push(OP_STR_GT), true);
 
-        case InputOpcode.OP_EQUALS:
+        case InputOpcode.OP_EQUALS: {
+            const leftIsVar = node.left && node.left.opcode === InputOpcode.VAR_GET && node.left.inputs && node.left.inputs.variable;
+            const rightIsVar = node.right && node.right.opcode === InputOpcode.VAR_GET && node.right.inputs && node.right.inputs.variable;
+            // Hoist var = "const" (including var = "") to 1-cycle f64 comparison (zero StringPool!)
+            if (leftIsVar && isNonNumericStrConst(node.right)) {
+                const v = node.left.inputs.variable;
+                const vk = varKey(v);
+                if (isEmptyStrConst(node.right) && this.emptyTrackedVars.has(vk)) {
+                    const eSlot = this.getEmptyFlagSlot(v);
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, eSlot);
+                    return this.emitConst(0) && (this.bytes.push(OP_NE), true);
+                }
+                if (!this.writtenVarKeys.has(vk)) {
+                    const eqSlot = this.getHoistedEqSlot(v, node.right.inputs.value.toLowerCase());
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, eqSlot);
+                    return this.emitConst(0) && (this.bytes.push(OP_NE), true);
+                }
+            }
+            if (rightIsVar && isNonNumericStrConst(node.left)) {
+                const v = node.right.inputs.variable;
+                const vk = varKey(v);
+                if (isEmptyStrConst(node.left) && this.emptyTrackedVars.has(vk)) {
+                    const eSlot = this.getEmptyFlagSlot(v);
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, eSlot);
+                    return this.emitConst(0) && (this.bytes.push(OP_NE), true);
+                }
+                if (!this.writtenVarKeys.has(vk)) {
+                    const eqSlot = this.getHoistedEqSlot(v, node.left.inputs.value.toLowerCase());
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, eqSlot);
+                    return this.emitConst(0) && (this.bytes.push(OP_NE), true);
+                }
+            }
             if (this.isGuaranteedNumeric(node.left) && this.isGuaranteedNumeric(node.right)) {
-                return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_EQ), true);
+                const leftTracked = leftIsVar && this.emptyTrackedVars.has(varKey(node.left.inputs.variable));
+                const rightTracked = rightIsVar && this.emptyTrackedVars.has(varKey(node.right.inputs.variable));
+                if (!leftTracked && !rightTracked) {
+                    return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_EQ), true);
+                }
+                if (leftTracked && !rightTracked) {
+                    const eSlot = this.getEmptyFlagSlot(node.left.inputs.variable);
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, eSlot);
+                    if (!this.emitConst(0)) return false;
+                    this.bytes.push(OP_EQ);
+                    return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_EQ, OP_AND), true);
+                }
+                if (!leftTracked && rightTracked) {
+                    const eSlot = this.getEmptyFlagSlot(node.right.inputs.variable);
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, eSlot);
+                    if (!this.emitConst(0)) return false;
+                    this.bytes.push(OP_EQ);
+                    return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_EQ, OP_AND), true);
+                }
+                // Both sides empty-tracked: (e1 == e2) && (e1 != 0 || v1 == v2)
+                const e1 = this.getEmptyFlagSlot(node.left.inputs.variable);
+                const e2 = this.getEmptyFlagSlot(node.right.inputs.variable);
+                if (this.failed) return false;
+                this.bytes.push(OP_GET_VAR, e1, OP_GET_VAR, e2, OP_EQ, OP_GET_VAR, e1);
+                if (!this.emitConst(0)) return false;
+                this.bytes.push(OP_NE);
+                return this.emitNumber(node.left) && this.emitNumber(node.right) && (this.bytes.push(OP_EQ, OP_OR, OP_AND), true);
             }
             // String / mixed equality via Rust StringPool::equals_ci (exact Scratch semantics!)
             return this.emitString(node.left) && this.emitString(node.right) && (this.bytes.push(OP_STR_EQ), true);
+        }
 
         case InputOpcode.OP_CONTAINS:
             return this.emitString(node.string) && this.emitString(node.contains) && (this.bytes.push(OP_STR_CONTAINS), true);
@@ -1114,6 +1277,22 @@ class IrEncoder {
             }
             const slot = this.getVarSlot(node.variable);
             if (this.failed) return false;
+            if (node.variable && this.emptyTrackedVars.has(varKey(node.variable))) {
+                const eSlot = this.getEmptyFlagSlot(node.variable);
+                if (this.failed) return false;
+                if (isEmptyStrConst(node.value)) {
+                    if (!this.emitConst(0)) return false;
+                    this.bytes.push(OP_SET_VAR, slot);
+                    if (!this.emitConst(1)) return false;
+                    this.bytes.push(OP_SET_VAR, eSlot);
+                    return true;
+                }
+                if (!this.emitNumber(node.value)) return false;
+                this.bytes.push(OP_SET_VAR, slot);
+                if (!this.emitConst(0)) return false;
+                this.bytes.push(OP_SET_VAR, eSlot);
+                return true;
+            }
             return this.emitNumber(node.value) && (this.bytes.push(OP_SET_VAR, slot), true);
         }
 
@@ -1241,6 +1420,11 @@ class IrEncoder {
             const c1 = this.addConst(1);
             if (this.failed) return false;
             this.bytes.push(OP_CONST, c0 & 0xFF, (c0 >> 8) & 0xFF, OP_SET_VAR, varSlot);
+            if (this.emptyTrackedVars.has(varKey(node.variable))) {
+                const eSlot = this.getEmptyFlagSlot(node.variable);
+                if (this.failed) return false;
+                this.bytes.push(OP_CONST, c0 & 0xFF, (c0 >> 8) & 0xFF, OP_SET_VAR, eSlot);
+            }
             // repeat (count) { var = var + 1; do }
             if (!this.emitNumber(node.count)) return false;
             this.bytes.push(OP_REPEAT_BEGIN, repSlot);
@@ -1527,6 +1711,17 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
     }
 
     const variants = Object.keys(irProcedures);
+    // Pre-scan all written variables across non-yielding sprite procedures so read-only
+    // eq:const("Overworld"/"Nether"/"starfield") hoisting is 100% sound across intra-module calls.
+    const spriteWrittenVars = new Set();
+    for (let i = 0; i < variants.length; i++) {
+        const p = irProcedures[variants[i]];
+        if (p && p.isProcedure && !p.yields && p.stack && Array.isArray(p.stack.blocks)) {
+            collectWrittenVars(p.stack, spriteWrittenVars);
+        }
+    }
+
+    const spriteEmptyTracked = new Set();
     let eligible = [];
     for (let i = 0; i < variants.length; i++) {
         const v = variants[i];
@@ -1539,7 +1734,11 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
         }
         const nArgs = Array.isArray(p.arguments) ? p.arguments.length : 0;
         if (nArgs > 32) continue;
-        if (scanStringVars(p.stack).size > 0) continue;
+        const sv = scanStringVars(p.stack, spriteWrittenVars);
+        if (sv.size > 0) continue;
+        if (sv._emptyTracked) {
+            for (const ek of sv._emptyTracked) spriteEmptyTracked.add(ek);
+        }
         eligible.push(v);
     }
 
@@ -1576,6 +1775,8 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
             };
             const enc = new IrEncoder(nArgs, hasRet, new Set(), null, isolated);
             enc.irProcedures = irProcedures;
+            enc.writtenVarKeys = spriteWrittenVars;
+            enc.emptyTrackedVars = spriteEmptyTracked;
             enc.inlineVariantSet.add(v);
             const ok = enc.emitStack(p.stack) &&
                 !enc.failed &&
@@ -1625,6 +1826,8 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
         const hasRet = Boolean(p.return);
         const enc = new IrEncoder(nArgs, hasRet, new Set(), null, finalShared);
         enc.irProcedures = irProcedures;
+        enc.writtenVarKeys = spriteWrittenVars;
+        enc.emptyTrackedVars = spriteEmptyTracked;
         enc.inlineVariantSet.add(v);
         if (!enc.emitStack(p.stack) || enc.failed || finalShared.vars.length > 246 || finalShared.lists.length > 64) {
             spriteMultiWasmCache.set(irProcedures, null);
@@ -1788,6 +1991,8 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
 
         const encoder = new IrEncoder(numParams, hasReturn, strVarKeys, null);
         encoder.irProcedures = irProcedures;
+        if (strVarKeys._writtenVars) encoder.writtenVarKeys = strVarKeys._writtenVars;
+        if (strVarKeys._emptyTracked) encoder.emptyTrackedVars = strVarKeys._emptyTracked;
         if (script.procedureVariant) {
             encoder.inlineVariantSet.add(script.procedureVariant);
         }
@@ -2528,7 +2733,19 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 }
             }
             for (let i = 0; i < nVars; i++) {
+                const desc = varDescs[i];
                 const v = boundVars[i].value;
+                if (desc.trKind === 'eq_const') {
+                    const tl = desc.targetLower;
+                    entryVarSnapshot[i] = (typeof v === 'string'
+                        ? (tl === '' ? v === '' : v.toLowerCase() === tl)
+                        : (tl === '' ? false : ('' + v).toLowerCase() === tl)) ? 1 : 0;
+                    continue;
+                }
+                if (desc.trKind === 'is_empty') {
+                    entryVarSnapshot[i] = v === '' ? 1 : 0;
+                    continue;
+                }
                 if (typeof v === 'number') {
                     entryVarSnapshot[i] = v;
                 } else if (typeof v === 'boolean') {
@@ -2606,8 +2823,16 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 if (nVars > 0) {
                     const varsViewOut = getVarsView();
                     for (let i = 0; i < nVars; i++) {
+                        const desc = varDescs[i];
+                        if (desc.trKind === 'eq_const') continue;
                         const outV = varsViewOut[i];
-                        if (outV !== entryVarSnapshot[i] || typeof boundVars[i].value === 'number') {
+                        if (desc.trKind === 'is_empty') {
+                            if (outV === 1) {
+                                boundVars[i].value = '';
+                            }
+                            continue;
+                        }
+                        if (outV !== entryVarSnapshot[i] || typeof boundVars[i].value === 'number' || desc.hasEmptyFlag) {
                             boundVars[i].value = outV;
                         }
                     }
