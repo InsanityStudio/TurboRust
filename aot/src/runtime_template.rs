@@ -1,0 +1,432 @@
+//! Zero-dependency native Rust Scratch runtime embedded into every AOT-compiled project.
+
+pub const RUNTIME_RS: &str = r#"// ============================================================================
+// TurboRust AOT Native Runtime (Zero-GC, Exact Scratch 3.0 Semantics)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+}
+
+impl Default for Value {
+    #[inline]
+    fn default() -> Self {
+        Value::Num(0.0)
+    }
+}
+
+#[inline]
+pub fn is_not_actually_zero(s: &str) -> bool {
+    for b in s.bytes() {
+        if (b'0'..=b'9').contains(&b) || b == b'\t' {
+            return false;
+        }
+    }
+    true
+}
+
+impl Value {
+    #[inline]
+    pub fn to_num(&self) -> f64 {
+        match self {
+            Value::Num(n) => if n.is_nan() { 0.0 } else { *n },
+            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+            Value::Str(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    0.0
+                } else {
+                    match t.parse::<f64>() {
+                        Ok(n) if !n.is_nan() => n,
+                        _ => 0.0,
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_str(&self) -> String {
+        match self {
+            Value::Str(s) => s.clone(),
+            Value::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+            Value::Num(n) => {
+                if n.is_nan() {
+                    "NaN".to_string()
+                } else if *n == 0.0 {
+                    "0".to_string()
+                } else if n.is_infinite() {
+                    if *n > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
+                } else {
+                    format!("{n}")
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn to_bool(&self) -> bool {
+        match self {
+            Value::Bool(b) => *b,
+            Value::Num(n) => *n != 0.0 && !n.is_nan(),
+            Value::Str(s) => !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false")),
+        }
+    }
+
+    #[inline]
+    pub fn as_strict_num(&self) -> Option<f64> {
+        match self {
+            Value::Num(n) => if n.is_nan() { None } else { Some(*n) },
+            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            Value::Str(s) => {
+                if s.is_empty() {
+                    return None;
+                }
+                let t = s.trim();
+                if t.is_empty() {
+                    return None;
+                }
+                match t.parse::<f64>() {
+                    Ok(n) if !n.is_nan() => {
+                        if n == 0.0 && is_not_actually_zero(s) {
+                            None
+                        } else {
+                            Some(n)
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn scratch_eq(a: &Value, b: &Value) -> bool {
+    if let (Value::Num(x), Value::Num(y)) = (a, b) {
+        return *x == *y;
+    }
+    if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
+        return x == y;
+    }
+    a.to_str().to_lowercase() == b.to_str().to_lowercase()
+}
+
+#[inline]
+pub fn scratch_lt(a: &Value, b: &Value) -> bool {
+    if let (Value::Num(x), Value::Num(y)) = (a, b) {
+        return *x < *y;
+    }
+    if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
+        return x < y;
+    }
+    a.to_str().to_lowercase() < b.to_str().to_lowercase()
+}
+
+#[inline]
+pub fn scratch_gt(a: &Value, b: &Value) -> bool {
+    if let (Value::Num(x), Value::Num(y)) = (a, b) {
+        return *x > *y;
+    }
+    if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
+        return x > y;
+    }
+    a.to_str().to_lowercase() > b.to_str().to_lowercase()
+}
+
+#[inline]
+pub fn scratch_mod(a: f64, b: f64) -> f64 {
+    let mut r = a % b;
+    if r != 0.0 && !r.is_nan() && ((r < 0.0) != (b < 0.0)) {
+        r += b;
+    }
+    r
+}
+
+#[inline]
+pub fn scratch_letter_of(s: &str, idx_1based: f64) -> String {
+    let i = idx_1based.floor() as isize;
+    if i < 1 {
+        return String::new();
+    }
+    s.chars().nth((i - 1) as usize).map(|c| c.to_string()).unwrap_or_default()
+}
+
+#[inline]
+pub fn scratch_contains(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+#[inline]
+pub fn scratch_math_op(op: &str, n: f64) -> f64 {
+    match op {
+        "abs" => n.abs(),
+        "floor" => n.floor(),
+        "ceiling" => n.ceil(),
+        "sqrt" => n.sqrt(),
+        "sin" => ((n * std::f64::consts::PI / 180.0).sin() * 1e10).round() / 1e10,
+        "cos" => ((n * std::f64::consts::PI / 180.0).cos() * 1e10).round() / 1e10,
+        "tan" => {
+            let m = scratch_mod(n, 360.0);
+            if m == 90.0 { f64::INFINITY }
+            else if m == 270.0 { f64::NEG_INFINITY }
+            else { ((n * std::f64::consts::PI / 180.0).tan() * 1e10).round() / 1e10 }
+        }
+        "asin" => n.asin() * 180.0 / std::f64::consts::PI,
+        "acos" => n.acos() * 180.0 / std::f64::consts::PI,
+        "atan" => n.atan() * 180.0 / std::f64::consts::PI,
+        "ln" => n.ln(),
+        "log" => n.log10(),
+        "e ^" => n.exp(),
+        "10 ^" => 10.0_f64.powf(n),
+        _ => 0.0,
+    }
+}
+
+#[inline]
+pub fn list_f64_get(list: &[f64], idx_1based: f64) -> f64 {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() {
+        list[(i - 1) as usize]
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+pub fn list_f64_replace(list: &mut [f64], idx_1based: f64, val: f64) {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() {
+        list[(i - 1) as usize] = val;
+    }
+}
+
+#[inline]
+pub fn list_f64_delete(list: &mut Vec<f64>, idx_1based: f64) {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() {
+        list.remove((i - 1) as usize);
+    }
+}
+
+#[inline]
+pub fn list_f64_insert(list: &mut Vec<f64>, idx_1based: f64, val: f64) {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() + 1 {
+        list.insert((i - 1) as usize, val);
+    }
+}
+
+#[inline]
+pub fn list_f64_find(list: &[f64], val: f64) -> f64 {
+    for (i, &x) in list.iter().enumerate() {
+        if x == val {
+            return (i + 1) as f64;
+        }
+    }
+    0.0
+}
+
+#[inline]
+pub fn list_val_get(list: &[Value], idx_1based: f64) -> Value {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() {
+        list[(i - 1) as usize].clone()
+    } else {
+        Value::Str(String::new())
+    }
+}
+
+#[inline]
+pub fn list_val_replace(list: &mut [Value], idx_1based: f64, val: Value) {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() {
+        list[(i - 1) as usize] = val;
+    }
+}
+
+#[inline]
+pub fn list_val_delete(list: &mut Vec<Value>, idx_1based: f64) {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() {
+        list.remove((i - 1) as usize);
+    }
+}
+
+#[inline]
+pub fn list_val_insert(list: &mut Vec<Value>, idx_1based: f64, val: Value) {
+    let i = idx_1based.floor() as isize;
+    if i >= 1 && (i as usize) <= list.len() + 1 {
+        list.insert((i - 1) as usize, val);
+    }
+}
+
+#[inline]
+pub fn list_val_find(list: &[Value], val: &Value) -> f64 {
+    for (i, x) in list.iter().enumerate() {
+        if scratch_eq(x, val) {
+            return (i + 1) as f64;
+        }
+    }
+    0.0
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PenLine {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub rgba: [u8; 4],
+    pub diameter: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PenBuffer {
+    pub lines: Vec<PenLine>,
+    pub total_lines_ever: u64,
+}
+
+impl PenBuffer {
+    pub fn new() -> Self {
+        Self {
+            lines: Vec::with_capacity(65536),
+            total_lines_ever: 0,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
+    #[inline]
+    pub fn push_line(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, rgba: [u8; 4], diameter: f64) {
+        self.lines.push(PenLine {
+            x0: x0 as f32,
+            y0: y0 as f32,
+            x1: x1 as f32,
+            y1: y1 as f32,
+            rgba,
+            diameter: diameter.clamp(1.0, 1200.0) as f32,
+        });
+        self.total_lines_ever += 1;
+    }
+
+    /// Rasterize current pen lines onto a 480x360 RGB PPM image for visual verification.
+    pub fn write_ppm(&self, path: &str) -> std::io::Result<()> {
+        const W: usize = 480;
+        const H: usize = 360;
+        let mut fb = vec![255u8; W * H * 3];
+        for l in &self.lines {
+            let x0 = l.x0 + 240.0;
+            let y0 = 180.0 - l.y0;
+            let x1 = l.x1 + 240.0;
+            let y1 = 180.0 - l.y1;
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+            let r = (l.diameter * 0.5).max(0.5) as i32;
+            for s in 0..=steps {
+                let t = s as f32 / steps as f32;
+                let cx = (x0 + dx * t).round() as i32;
+                let cy = (y0 + dy * t).round() as i32;
+                for oy in -r..=r {
+                    let py = cy + oy;
+                    if py < 0 || py >= H as i32 { continue; }
+                    for ox in -r..=r {
+                        if ox * ox + oy * oy > r * r + 1 { continue; }
+                        let px = cx + ox;
+                        if px < 0 || px >= W as i32 { continue; }
+                        let idx = (py as usize * W + px as usize) * 3;
+                        fb[idx] = l.rgba[0];
+                        fb[idx + 1] = l.rgba[1];
+                        fb[idx + 2] = l.rgba[2];
+                    }
+                }
+            }
+        }
+        use std::io::Write;
+        let mut f = std::fs::File::create(path)?;
+        write!(f, "P6\n{W} {H}\n255\n")?;
+        f.write_all(&fb)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetState {
+    pub x: f64,
+    pub y: f64,
+    pub direction: f64,
+    pub size: f64,
+    pub visible: bool,
+    pub costume_idx: usize,
+    pub pen_down: bool,
+    pub pen_rgba: [u8; 4],
+    pub pen_size: f64,
+}
+
+impl TargetState {
+    pub fn new(x: f64, y: f64, direction: f64, size: f64, visible: bool, costume_idx: usize) -> Self {
+        Self {
+            x,
+            y,
+            direction,
+            size,
+            visible,
+            costume_idx,
+            pen_down: false,
+            pen_rgba: [0, 0, 255, 255],
+            pen_size: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn set_xy(&mut self, nx: f64, ny: f64, pen: &mut PenBuffer) {
+        let nx = if nx.is_nan() { 0.0 } else { nx };
+        let ny = if ny.is_nan() { 0.0 } else { ny };
+        if self.pen_down {
+            pen.push_line(self.x, self.y, nx, ny, self.pen_rgba, self.pen_size);
+        }
+        self.x = nx;
+        self.y = ny;
+    }
+
+    #[inline]
+    pub fn set_pen_color_num(&mut self, col: f64) {
+        let c = col as i64 as u32;
+        let a = ((c >> 24) & 0xFF) as u8;
+        let r = ((c >> 16) & 0xFF) as u8;
+        let g = ((c >> 8) & 0xFF) as u8;
+        let b = (c & 0xFF) as u8;
+        self.pen_rgba = [r, g, b, if a == 0 { 255 } else { a }];
+    }
+}
+
+pub struct Rng(u64);
+impl Rng {
+    pub fn new() -> Self { Self(0x9E3779B97F4A7C15) }
+    #[inline]
+    pub fn next_f64(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        (x >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+    }
+    #[inline]
+    pub fn random_range(&mut self, a: f64, b: f64) -> f64 {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if lo.fract() == 0.0 && hi.fract() == 0.0 {
+            lo + (self.next_f64() * (hi - lo + 1.0)).floor()
+        } else {
+            lo + self.next_f64() * (hi - lo)
+        }
+    }
+}
+"#;

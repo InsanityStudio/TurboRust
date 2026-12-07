@@ -1,0 +1,1064 @@
+//! Scratch AST + Whole-Program Type Inference -> Native Rust/LLVM Code Generator.
+
+use crate::analyze::{AnalyzedProject, HatKind, ListType, ProcInfo, VarType};
+use crate::json::JsonValue;
+use crate::runtime_template::RUNTIME_RS;
+use crate::sb3::{Sb3Block, Sb3Input, Sb3Project, Sb3Target};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+pub fn generate_rust(proj: &Sb3Project, analyzed: &AnalyzedProject) -> String {
+    let mut g = Codegen {
+        proj,
+        analyzed,
+        out: String::with_capacity(64 * 1024),
+        indent: 0,
+    };
+    g.emit_program();
+    g.out
+}
+
+struct Codegen<'a> {
+    proj: &'a Sb3Project,
+    analyzed: &'a AnalyzedProject,
+    out: String,
+    indent: usize,
+}
+
+impl<'a> Codegen<'a> {
+    fn line(&mut self, s: &str) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    fn emit_program(&mut self) {
+        self.out.push_str(
+            "#![allow(unused_variables, unused_mut, unused_parens, dead_code, non_snake_case, unreachable_code, clippy::all)]\n",
+        );
+        self.out.push_str(RUNTIME_RS);
+        self.out.push('\n');
+
+        // 1. ProjectState struct
+        self.line("pub struct ProjectState {");
+        self.indent += 1;
+        self.line(&format!("pub targets: [TargetState; {}],", self.proj.targets.len().max(1)));
+        self.line("pub pen: PenBuffer,");
+        self.line("pub rng: Rng,");
+        self.line("pub start_time: std::time::Instant,");
+        self.line("pub stopped: bool,");
+        self.line("pub forever_limit: u64,");
+        for v in self.analyzed.vars.values() {
+            let ty = match v.ty {
+                VarType::F64 => "f64",
+                VarType::Value => "Value",
+            };
+            self.line(&format!("pub {}: {}, // {}", v.field_name, ty, sanitize_comment(&v.scratch_name)));
+        }
+        for l in self.analyzed.lists.values() {
+            let ty = match l.ty {
+                ListType::F64 => "Vec<f64>",
+                ListType::Value => "Vec<Value>",
+            };
+            self.line(&format!("pub {}: {}, // {}", l.field_name, ty, sanitize_comment(&l.scratch_name)));
+        }
+        self.indent -= 1;
+        self.line("}\n");
+
+        // 2. ProjectState::new()
+        self.line("impl ProjectState {");
+        self.indent += 1;
+        self.line("pub fn new() -> Self {");
+        self.indent += 1;
+        self.line("Self {");
+        self.indent += 1;
+        self.line("targets: [");
+        self.indent += 1;
+        if self.proj.targets.is_empty() {
+            self.line("TargetState::new(0.0, 0.0, 90.0, 100.0, true, 0),");
+        } else {
+            for t in &self.proj.targets {
+                self.line(&format!(
+                    "TargetState::new({:?}_f64, {:?}_f64, {:?}_f64, {:?}_f64, {}, {}),",
+                    t.x, t.y, t.direction, t.size, t.visible, t.current_costume
+                ));
+            }
+        }
+        self.indent -= 1;
+        self.line("],");
+        self.line("pen: PenBuffer::new(),");
+        self.line("rng: Rng::new(),");
+        self.line("start_time: std::time::Instant::now(),");
+        self.line("stopped: false,");
+        self.line("forever_limit: 1,");
+        for v in self.analyzed.vars.values() {
+            let init_expr = match v.ty {
+                VarType::F64 => format!("{:?}_f64", json_to_f64(&v.init)),
+                VarType::Value => json_to_value_expr(&v.init),
+            };
+            self.line(&format!("{}: {},", v.field_name, init_expr));
+        }
+        for l in self.analyzed.lists.values() {
+            let init_expr = if l.init.is_empty() {
+                "Vec::new()".to_string()
+            } else {
+                let items: Vec<String> = l
+                    .init
+                    .iter()
+                    .map(|it| match l.ty {
+                        ListType::F64 => format!("{:?}_f64", json_to_f64(it)),
+                        ListType::Value => json_to_value_expr(it),
+                    })
+                    .collect();
+                format!("vec![{}]", items.join(", "))
+            };
+            self.line(&format!("{}: {},", l.field_name, init_expr));
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}\n");
+
+        // 3. Emit broadcast dispatcher
+        self.line("pub fn broadcast(&mut self, msg: &str) {");
+        self.indent += 1;
+        self.line("match msg.to_lowercase().as_str() {");
+        self.indent += 1;
+        for (msg, hat_indices) in &self.analyzed.broadcasts {
+            let mut calls = String::new();
+            for &h_idx in hat_indices {
+                let _ = write!(calls, "self.{}(); ", self.analyzed.hats[h_idx].fn_name);
+            }
+            self.line(&format!("{:?} => {{ {} }}", msg, calls));
+        }
+        self.line("_ => {}");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}\n");
+
+        // 4. Emit every custom procedure
+        for p in &self.analyzed.procs {
+            self.emit_proc(p);
+        }
+
+        // 5. Emit every hat script
+        for h in &self.analyzed.hats {
+            self.line(&format!("pub fn {}(&mut self) {{", h.fn_name));
+            self.indent += 1;
+            let empty_args = BTreeMap::new();
+            self.emit_chain(h.target_idx, h.first_block.as_deref(), &empty_args);
+            self.indent -= 1;
+            self.line("}\n");
+        }
+
+        // 6. Entry point: run_green_flag()
+        self.line("pub fn run_green_flag(&mut self) {");
+        self.indent += 1;
+        for h in &self.analyzed.hats {
+            if matches!(h.kind, HatKind::GreenFlag) {
+                self.line(&format!("if !self.stopped {{ self.{}(); }}", h.fn_name));
+            }
+        }
+        self.indent -= 1;
+        self.line("}\n");
+
+        // 7. Variable printer for verification / tests
+        self.line("pub fn print_vars(&self) {");
+        self.indent += 1;
+        for v in self.analyzed.vars.values() {
+            match v.ty {
+                VarType::F64 => {
+                    self.line(&format!(
+                        "println!(\"VAR {}={{}}\", self.{});",
+                        escape_fmt(&v.scratch_name),
+                        v.field_name
+                    ));
+                }
+                VarType::Value => {
+                    self.line(&format!(
+                        "println!(\"VAR {}={{}}\", self.{}.to_str());",
+                        escape_fmt(&v.scratch_name),
+                        v.field_name
+                    ));
+                }
+            }
+        }
+        self.line("println!(\"PEN_LINES={}\", self.pen.total_lines_ever);");
+        self.indent -= 1;
+        self.line("}");
+
+        self.indent -= 1;
+        self.line("}\n");
+
+        // 8. Native CLI main()
+        self.out.push_str(
+            r#"fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut bench_ticks: u64 = 1;
+    let mut print_vars = false;
+    let mut dump_ppm: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench-ticks" if i + 1 < args.len() => {
+                bench_ticks = args[i + 1].parse().unwrap_or(1);
+                i += 2;
+            }
+            "--dump-ppm" if i + 1 < args.len() => {
+                dump_ppm = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--print-vars" => {
+                print_vars = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut state = ProjectState::new();
+    state.forever_limit = bench_ticks;
+    let t0 = std::time::Instant::now();
+    state.run_green_flag();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let avg_ms = elapsed_ms / (bench_ticks.max(1) as f64);
+    let fps = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
+
+    if print_vars {
+        state.print_vars();
+    }
+    if let Some(ref p) = dump_ppm {
+        if let Err(e) = state.pen.write_ppm(p) {
+            eprintln!("Failed to write PPM '{p}': {e}");
+        }
+    }
+    println!(
+        "TURBORUST_AOT_BENCH ticks={} total_ms={:.3} avg_ms={:.3} fps={:.1} pen_lines={}",
+        bench_ticks, elapsed_ms, avg_ms, fps, state.pen.total_lines_ever
+    );
+}
+"#,
+        );
+    }
+
+    fn emit_proc(&mut self, p: &'a ProcInfo) {
+        let mut params = Vec::with_capacity(p.arg_names.len());
+        let mut arg_map = BTreeMap::new();
+        for (i, name) in p.arg_names.iter().enumerate() {
+            let pname = format!("p_{i}");
+            params.push(format!("{pname}: Value"));
+            arg_map.insert(name.clone(), pname);
+        }
+        let sig = if params.is_empty() {
+            format!("pub fn {}(&mut self) {{ // {}", p.fn_name, sanitize_comment(&p.proccode))
+        } else {
+            format!(
+                "pub fn {}(&mut self, {}) {{ // {}",
+                p.fn_name,
+                params.join(", "),
+                sanitize_comment(&p.proccode)
+            )
+        };
+        self.line(&sig);
+        self.indent += 1;
+        self.emit_chain(p.target_idx, p.body_first_block.as_deref(), &arg_map);
+        self.indent -= 1;
+        self.line("}\n");
+    }
+
+    fn emit_chain(
+        &mut self,
+        t_idx: usize,
+        mut cur: Option<&'a str>,
+        arg_map: &BTreeMap<String, String>,
+    ) {
+        let target = &self.proj.targets[t_idx];
+        let mut visited = 0usize;
+        while let Some(bid) = cur {
+            visited += 1;
+            if visited > 100_000 {
+                break;
+            }
+            let Some(block) = target.blocks.get(bid) else {
+                break;
+            };
+            self.emit_stmt(t_idx, target, block, arg_map);
+            cur = block.next.as_deref();
+        }
+    }
+
+    fn emit_stmt(
+        &mut self,
+        t_idx: usize,
+        target: &'a Sb3Target,
+        block: &'a Sb3Block,
+        arg_map: &BTreeMap<String, String>,
+    ) {
+        match block.opcode.as_str() {
+            "data_setvariableto" => {
+                if let Some(fld) = block.fields.get("VARIABLE") {
+                    if let Some(v) =
+                        self.analyzed.resolve_var(t_idx, fld.id.as_deref(), &fld.value)
+                    {
+                        let inp = block.inputs.get("VALUE").unwrap_or(&Sb3Input::Empty);
+                        match v.ty {
+                            VarType::F64 => {
+                                let expr = self.emit_num(t_idx, target, inp, arg_map);
+                                self.line(&format!("self.{} = {};", v.field_name, expr));
+                            }
+                            VarType::Value => {
+                                let expr = self.emit_val(t_idx, target, inp, arg_map);
+                                self.line(&format!("self.{} = {};", v.field_name, expr));
+                            }
+                        }
+                    }
+                }
+            }
+            "data_changevariableby" => {
+                if let Some(fld) = block.fields.get("VARIABLE") {
+                    if let Some(v) =
+                        self.analyzed.resolve_var(t_idx, fld.id.as_deref(), &fld.value)
+                    {
+                        let inp = block.inputs.get("VALUE").unwrap_or(&Sb3Input::Empty);
+                        let delta = self.emit_num(t_idx, target, inp, arg_map);
+                        match v.ty {
+                            VarType::F64 => {
+                                self.line(&format!("self.{} += {};", v.field_name, delta));
+                            }
+                            VarType::Value => {
+                                self.line(&format!(
+                                    "self.{} = Value::Num(self.{}.to_num() + {});",
+                                    v.field_name, v.field_name, delta
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "data_addtolist" => {
+                if let Some(fld) = block.fields.get("LIST") {
+                    if let Some(l) =
+                        self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value)
+                    {
+                        let inp = block.inputs.get("ITEM").unwrap_or(&Sb3Input::Empty);
+                        match l.ty {
+                            ListType::F64 => {
+                                let e = self.emit_num(t_idx, target, inp, arg_map);
+                                self.line(&format!("self.{}.push({});", l.field_name, e));
+                            }
+                            ListType::Value => {
+                                let e = self.emit_val(t_idx, target, inp, arg_map);
+                                self.line(&format!("self.{}.push({});", l.field_name, e));
+                            }
+                        }
+                    }
+                }
+            }
+            "data_deletealloflist" => {
+                if let Some(fld) = block.fields.get("LIST") {
+                    if let Some(l) =
+                        self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value)
+                    {
+                        self.line(&format!("self.{}.clear();", l.field_name));
+                    }
+                }
+            }
+            "data_deleteoflist" => {
+                if let Some(fld) = block.fields.get("LIST") {
+                    if let Some(l) =
+                        self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value)
+                    {
+                        let inp = block.inputs.get("INDEX").unwrap_or(&Sb3Input::Empty);
+                        if matches!(inp, Sb3Input::StringLit(s) if s == "all") {
+                            self.line(&format!("self.{}.clear();", l.field_name));
+                        } else if matches!(inp, Sb3Input::StringLit(s) if s == "last") {
+                            self.line(&format!("self.{}.pop();", l.field_name));
+                        } else {
+                            let idx = self.emit_num(t_idx, target, inp, arg_map);
+                            let helper = match l.ty {
+                                ListType::F64 => "list_f64_delete",
+                                ListType::Value => "list_val_delete",
+                            };
+                            self.line(&format!("{}(&mut self.{}, {});", helper, l.field_name, idx));
+                        }
+                    }
+                }
+            }
+            "data_insertatlist" => {
+                if let Some(fld) = block.fields.get("LIST") {
+                    if let Some(l) =
+                        self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value)
+                    {
+                        let idx = self.emit_num(
+                            t_idx,
+                            target,
+                            block.inputs.get("INDEX").unwrap_or(&Sb3Input::Empty),
+                            arg_map,
+                        );
+                        let item_inp = block.inputs.get("ITEM").unwrap_or(&Sb3Input::Empty);
+                        match l.ty {
+                            ListType::F64 => {
+                                let it = self.emit_num(t_idx, target, item_inp, arg_map);
+                                self.line(&format!(
+                                    "list_f64_insert(&mut self.{}, {}, {});",
+                                    l.field_name, idx, it
+                                ));
+                            }
+                            ListType::Value => {
+                                let it = self.emit_val(t_idx, target, item_inp, arg_map);
+                                self.line(&format!(
+                                    "list_val_insert(&mut self.{}, {}, {});",
+                                    l.field_name, idx, it
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "data_replaceitemoflist" => {
+                if let Some(fld) = block.fields.get("LIST") {
+                    if let Some(l) =
+                        self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value)
+                    {
+                        let idx = self.emit_num(
+                            t_idx,
+                            target,
+                            block.inputs.get("INDEX").unwrap_or(&Sb3Input::Empty),
+                            arg_map,
+                        );
+                        let item_inp = block.inputs.get("ITEM").unwrap_or(&Sb3Input::Empty);
+                        match l.ty {
+                            ListType::F64 => {
+                                let it = self.emit_num(t_idx, target, item_inp, arg_map);
+                                self.line(&format!(
+                                    "list_f64_replace(&mut self.{}, {}, {});",
+                                    l.field_name, idx, it
+                                ));
+                            }
+                            ListType::Value => {
+                                let it = self.emit_val(t_idx, target, item_inp, arg_map);
+                                self.line(&format!(
+                                    "list_val_replace(&mut self.{}, {}, {});",
+                                    l.field_name, idx, it
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "control_repeat" => {
+                let times = self.emit_num(
+                    t_idx,
+                    target,
+                    block.inputs.get("TIMES").unwrap_or(&Sb3Input::Empty),
+                    arg_map,
+                );
+                self.line(&format!("for _ in 0..(({times}).round().max(0.0) as usize) {{"));
+                self.indent += 1;
+                if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
+                    self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            "control_forever" => {
+                self.line("for _ in 0..self.forever_limit {");
+                self.indent += 1;
+                self.line("if self.stopped { break; }");
+                if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
+                    self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            "control_repeat_until" => {
+                let cond = self.emit_bool(
+                    t_idx,
+                    target,
+                    block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
+                    arg_map,
+                );
+                self.line(&format!("while !({cond}) && !self.stopped {{"));
+                self.indent += 1;
+                if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
+                    self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            "control_while" => {
+                let cond = self.emit_bool(
+                    t_idx,
+                    target,
+                    block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
+                    arg_map,
+                );
+                self.line(&format!("while ({cond}) && !self.stopped {{"));
+                self.indent += 1;
+                if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
+                    self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            "control_if" => {
+                let cond = self.emit_bool(
+                    t_idx,
+                    target,
+                    block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
+                    arg_map,
+                );
+                self.line(&format!("if {cond} {{"));
+                self.indent += 1;
+                if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
+                    self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            "control_if_else" => {
+                let cond = self.emit_bool(
+                    t_idx,
+                    target,
+                    block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
+                    arg_map,
+                );
+                self.line(&format!("if {cond} {{"));
+                self.indent += 1;
+                if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
+                    self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
+                }
+                self.indent -= 1;
+                self.line("} else {");
+                self.indent += 1;
+                if let Some(Sb3Input::BlockRef(sub2)) = block.inputs.get("SUBSTACK2") {
+                    self.emit_chain(t_idx, Some(sub2.as_str()), arg_map);
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+            "control_stop" => {
+                let opt = block
+                    .fields
+                    .get("STOP_OPTION")
+                    .map(|f| f.value.as_str())
+                    .unwrap_or("this script");
+                match opt {
+                    "all" => self.line("self.stopped = true; return;"),
+                    "this script" => self.line("return;"),
+                    _ => {}
+                }
+            }
+            "procedures_call" => {
+                if let Some(mut_info) = &block.mutation {
+                    if let Some(&p_idx) = self
+                        .analyzed
+                        .proc_by_code
+                        .get(&(t_idx, mut_info.proccode.clone()))
+                    {
+                        let p = &self.analyzed.procs[p_idx];
+                        let mut args = Vec::with_capacity(p.arg_ids.len());
+                        for aid in &p.arg_ids {
+                            let inp = block.inputs.get(aid).unwrap_or(&Sb3Input::Empty);
+                            args.push(self.emit_val(t_idx, target, inp, arg_map));
+                        }
+                        self.line(&format!("self.{}({});", p.fn_name, args.join(", ")));
+                    }
+                }
+            }
+            "event_broadcast" | "event_broadcastandwait" => {
+                let msg = self.emit_str(
+                    t_idx,
+                    target,
+                    block.inputs.get("BROADCAST_INPUT").unwrap_or(&Sb3Input::Empty),
+                    arg_map,
+                );
+                self.line(&format!("self.broadcast(&({msg}));"));
+            }
+            "motion_gotoxy" => {
+                let x = self.emit_num(t_idx, target, block.inputs.get("X").unwrap_or(&Sb3Input::Empty), arg_map);
+                let y = self.emit_num(t_idx, target, block.inputs.get("Y").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].set_xy({x}, {y}, &mut self.pen);"));
+            }
+            "motion_setx" => {
+                let x = self.emit_num(t_idx, target, block.inputs.get("X").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!(
+                    "let _y = self.targets[{t_idx}].y; self.targets[{t_idx}].set_xy({x}, _y, &mut self.pen);"
+                ));
+            }
+            "motion_sety" => {
+                let y = self.emit_num(t_idx, target, block.inputs.get("Y").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!(
+                    "let _x = self.targets[{t_idx}].x; self.targets[{t_idx}].set_xy(_x, {y}, &mut self.pen);"
+                ));
+            }
+            "motion_changexby" => {
+                let dx = self.emit_num(t_idx, target, block.inputs.get("DX").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!(
+                    "let (_x, _y) = (self.targets[{t_idx}].x, self.targets[{t_idx}].y); self.targets[{t_idx}].set_xy(_x + ({dx}), _y, &mut self.pen);"
+                ));
+            }
+            "motion_changeyby" => {
+                let dy = self.emit_num(t_idx, target, block.inputs.get("DY").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!(
+                    "let (_x, _y) = (self.targets[{t_idx}].x, self.targets[{t_idx}].y); self.targets[{t_idx}].set_xy(_x, _y + ({dy}), &mut self.pen);"
+                ));
+            }
+            "motion_pointindirection" => {
+                let d = self.emit_num(t_idx, target, block.inputs.get("DIRECTION").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].direction = {d};"));
+            }
+            "motion_turnright" => {
+                let d = self.emit_num(t_idx, target, block.inputs.get("DEGREES").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].direction += {d};"));
+            }
+            "motion_turnleft" => {
+                let d = self.emit_num(t_idx, target, block.inputs.get("DEGREES").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].direction -= {d};"));
+            }
+            "motion_movesteps" => {
+                let steps = self.emit_num(t_idx, target, block.inputs.get("STEPS").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!(
+                    "{{ let _s = {steps}; let _rad = (90.0 - self.targets[{t_idx}].direction).to_radians(); let (_x, _y) = (self.targets[{t_idx}].x, self.targets[{t_idx}].y); self.targets[{t_idx}].set_xy(_x + _s * _rad.cos(), _y + _s * _rad.sin(), &mut self.pen); }}"
+                ));
+            }
+            "pen_clear" => self.line("self.pen.clear();"),
+            "pen_penDown" => {
+                self.line(&format!("self.targets[{t_idx}].pen_down = true;"));
+                self.line(&format!(
+                    "let (_x, _y) = (self.targets[{t_idx}].x, self.targets[{t_idx}].y); self.targets[{t_idx}].set_xy(_x, _y, &mut self.pen);"
+                ));
+            }
+            "pen_penUp" => self.line(&format!("self.targets[{t_idx}].pen_down = false;")),
+            "pen_setPenColorToColor" => {
+                let col = self.emit_num(t_idx, target, block.inputs.get("COLOR").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].set_pen_color_num({col});"));
+            }
+            "pen_setPenSizeTo" => {
+                let sz = self.emit_num(t_idx, target, block.inputs.get("SIZE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].pen_size = ({sz}).clamp(1.0, 1200.0);"));
+            }
+            "pen_changePenSizeBy" => {
+                let dz = self.emit_num(t_idx, target, block.inputs.get("SIZE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!(
+                    "self.targets[{t_idx}].pen_size = (self.targets[{t_idx}].pen_size + ({dz})).clamp(1.0, 1200.0);"
+                ));
+            }
+            "looks_show" => self.line(&format!("self.targets[{t_idx}].visible = true;")),
+            "looks_hide" => self.line(&format!("self.targets[{t_idx}].visible = false;")),
+            "looks_setsizeto" => {
+                let sz = self.emit_num(t_idx, target, block.inputs.get("SIZE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].size = {sz};"));
+            }
+            "looks_changesizeby" => {
+                let dz = self.emit_num(t_idx, target, block.inputs.get("CHANGE").unwrap_or(&Sb3Input::Empty), arg_map);
+                self.line(&format!("self.targets[{t_idx}].size += {dz};"));
+            }
+            "sensing_resettimer" => self.line("self.start_time = std::time::Instant::now();"),
+            _ => {
+                // Non-critical / UI / sound / unimplemented opcode: safe no-op in Phase 1
+            }
+        }
+    }
+
+    fn emit_num(
+        &self,
+        t_idx: usize,
+        target: &Sb3Target,
+        input: &Sb3Input,
+        arg_map: &BTreeMap<String, String>,
+    ) -> String {
+        match input {
+            Sb3Input::Number(n) => format!("{n:?}_f64"),
+            Sb3Input::StringLit(s) => {
+                if let Ok(n) = s.trim().parse::<f64>() {
+                    if n.is_finite() {
+                        return format!("{n:?}_f64");
+                    }
+                }
+                if let Some(hex) = s.strip_prefix('#') {
+                    if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+                        return format!("{:?}_f64", rgb as f64);
+                    }
+                }
+                "0.0_f64".to_string()
+            }
+            Sb3Input::VarRef { id, name } => {
+                if let Some(v) = self.analyzed.resolve_var(t_idx, Some(id), name) {
+                    match v.ty {
+                        VarType::F64 => format!("self.{}", v.field_name),
+                        VarType::Value => format!("self.{}.to_num()", v.field_name),
+                    }
+                } else {
+                    "0.0_f64".to_string()
+                }
+            }
+            Sb3Input::BlockRef(bid) => {
+                let Some(b) = target.blocks.get(bid) else {
+                    return "0.0_f64".to_string();
+                };
+                match b.opcode.as_str() {
+                    "operator_add" => format!(
+                        "({} + {})",
+                        self.emit_num(t_idx, target, b.inputs.get("NUM1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_num(t_idx, target, b.inputs.get("NUM2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_subtract" => format!(
+                        "({} - {})",
+                        self.emit_num(t_idx, target, b.inputs.get("NUM1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_num(t_idx, target, b.inputs.get("NUM2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_multiply" => format!(
+                        "({} * {})",
+                        self.emit_num(t_idx, target, b.inputs.get("NUM1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_num(t_idx, target, b.inputs.get("NUM2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_divide" => format!(
+                        "({} / {})",
+                        self.emit_num(t_idx, target, b.inputs.get("NUM1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_num(t_idx, target, b.inputs.get("NUM2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_mod" => format!(
+                        "scratch_mod({}, {})",
+                        self.emit_num(t_idx, target, b.inputs.get("NUM1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_num(t_idx, target, b.inputs.get("NUM2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_round" => format!(
+                        "({}).round()",
+                        self.emit_num(t_idx, target, b.inputs.get("NUM").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_mathop" => {
+                        let op = b.fields.get("OPERATOR").map(|f| f.value.as_str()).unwrap_or("abs");
+                        let n = self.emit_num(t_idx, target, b.inputs.get("NUM").unwrap_or(&Sb3Input::Empty), arg_map);
+                        format!("scratch_math_op({op:?}, {n})")
+                    }
+                    "operator_random" => format!(
+                        "self.rng.random_range({}, {})",
+                        self.emit_num(t_idx, target, b.inputs.get("FROM").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_num(t_idx, target, b.inputs.get("TO").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_length" => format!(
+                        "(({}).chars().count() as f64)",
+                        self.emit_str(t_idx, target, b.inputs.get("STRING").unwrap_or(&Sb3Input::Empty), arg_map)
+                    ),
+                    "data_lengthoflist" => {
+                        if let Some(fld) = b.fields.get("LIST") {
+                            if let Some(l) = self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value) {
+                                return format!("(self.{}.len() as f64)", l.field_name);
+                            }
+                        }
+                        "0.0_f64".to_string()
+                    }
+                    "data_itemoflist" => {
+                        if let Some(fld) = b.fields.get("LIST") {
+                            if let Some(l) = self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value) {
+                                let idx = self.emit_num(t_idx, target, b.inputs.get("INDEX").unwrap_or(&Sb3Input::Empty), arg_map);
+                                return match l.ty {
+                                    ListType::F64 => format!("list_f64_get(&self.{}, {})", l.field_name, idx),
+                                    ListType::Value => format!("list_val_get(&self.{}, {}).to_num()", l.field_name, idx),
+                                };
+                            }
+                        }
+                        "0.0_f64".to_string()
+                    }
+                    "data_itemnumoflist" => {
+                        if let Some(fld) = b.fields.get("LIST") {
+                            if let Some(l) = self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value) {
+                                let inp = b.inputs.get("ITEM").unwrap_or(&Sb3Input::Empty);
+                                return match l.ty {
+                                    ListType::F64 => format!(
+                                        "list_f64_find(&self.{}, {})",
+                                        l.field_name,
+                                        self.emit_num(t_idx, target, inp, arg_map)
+                                    ),
+                                    ListType::Value => format!(
+                                        "list_val_find(&self.{}, &({}))",
+                                        l.field_name,
+                                        self.emit_val(t_idx, target, inp, arg_map)
+                                    ),
+                                };
+                            }
+                        }
+                        "0.0_f64".to_string()
+                    }
+                    "argument_reporter_string_number" => {
+                        if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
+                            if let Some(pname) = arg_map.get(name) {
+                                return format!("{pname}.to_num()");
+                            }
+                        }
+                        "0.0_f64".to_string()
+                    }
+                    "motion_xposition" => format!("self.targets[{t_idx}].x"),
+                    "motion_yposition" => format!("self.targets[{t_idx}].y"),
+                    "motion_direction" => format!("self.targets[{t_idx}].direction"),
+                    "looks_size" => format!("self.targets[{t_idx}].size"),
+                    "sensing_timer" => "self.start_time.elapsed().as_secs_f64()".to_string(),
+                    "operator_lt" | "operator_gt" | "operator_equals" | "operator_and"
+                    | "operator_or" | "operator_not" | "operator_contains"
+                    | "data_listcontainsitem" | "argument_reporter_boolean" => {
+                        format!("(if {} {{ 1.0_f64 }} else {{ 0.0_f64 }})", self.emit_bool(t_idx, target, input, arg_map))
+                    }
+                    _ => format!("({}).to_num()", self.emit_val(t_idx, target, input, arg_map)),
+                }
+            }
+            _ => "0.0_f64".to_string(),
+        }
+    }
+
+    fn emit_val(
+        &self,
+        t_idx: usize,
+        target: &Sb3Target,
+        input: &Sb3Input,
+        arg_map: &BTreeMap<String, String>,
+    ) -> String {
+        match input {
+            Sb3Input::Number(n) => format!("Value::Num({n:?}_f64)"),
+            Sb3Input::StringLit(s) => format!("Value::Str({s:?}.to_string())"),
+            Sb3Input::VarRef { id, name } => {
+                if let Some(v) = self.analyzed.resolve_var(t_idx, Some(id), name) {
+                    match v.ty {
+                        VarType::F64 => format!("Value::Num(self.{})", v.field_name),
+                        VarType::Value => format!("self.{}.clone()", v.field_name),
+                    }
+                } else {
+                    "Value::Num(0.0)".to_string()
+                }
+            }
+            Sb3Input::BlockRef(bid) => {
+                let Some(b) = target.blocks.get(bid) else {
+                    return "Value::Num(0.0)".to_string();
+                };
+                match b.opcode.as_str() {
+                    "operator_join" => format!(
+                        "Value::Str(format!(\"{{}}{{}}\", {}, {}))",
+                        self.emit_str(t_idx, target, b.inputs.get("STRING1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_str(t_idx, target, b.inputs.get("STRING2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_letter_of" => format!(
+                        "Value::Str(scratch_letter_of(&({}), {}))",
+                        self.emit_str(t_idx, target, b.inputs.get("STRING").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_num(t_idx, target, b.inputs.get("LETTER").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "data_itemoflist" => {
+                        if let Some(fld) = b.fields.get("LIST") {
+                            if let Some(l) = self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value) {
+                                let idx = self.emit_num(t_idx, target, b.inputs.get("INDEX").unwrap_or(&Sb3Input::Empty), arg_map);
+                                return match l.ty {
+                                    ListType::F64 => format!("Value::Num(list_f64_get(&self.{}, {}))", l.field_name, idx),
+                                    ListType::Value => format!("list_val_get(&self.{}, {})", l.field_name, idx),
+                                };
+                            }
+                        }
+                        "Value::Str(String::new())".to_string()
+                    }
+                    "argument_reporter_string_number" | "argument_reporter_boolean" => {
+                        if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
+                            if let Some(pname) = arg_map.get(name) {
+                                return format!("{pname}.clone()");
+                            }
+                        }
+                        "Value::Num(0.0)".to_string()
+                    }
+                    "operator_lt" | "operator_gt" | "operator_equals" | "operator_and"
+                    | "operator_or" | "operator_not" | "operator_contains"
+                    | "data_listcontainsitem" => {
+                        format!("Value::Bool({})", self.emit_bool(t_idx, target, input, arg_map))
+                    }
+                    _ => format!("Value::Num({})", self.emit_num(t_idx, target, input, arg_map)),
+                }
+            }
+            _ => "Value::Str(String::new())".to_string(),
+        }
+    }
+
+    fn emit_str(
+        &self,
+        t_idx: usize,
+        target: &Sb3Target,
+        input: &Sb3Input,
+        arg_map: &BTreeMap<String, String>,
+    ) -> String {
+        match input {
+            Sb3Input::StringLit(s) => format!("{s:?}.to_string()"),
+            _ => format!("({}).to_str()", self.emit_val(t_idx, target, input, arg_map)),
+        }
+    }
+
+    fn emit_bool(
+        &self,
+        t_idx: usize,
+        target: &Sb3Target,
+        input: &Sb3Input,
+        arg_map: &BTreeMap<String, String>,
+    ) -> String {
+        match input {
+            Sb3Input::BlockRef(bid) => {
+                let Some(b) = target.blocks.get(bid) else {
+                    return "false".to_string();
+                };
+                match b.opcode.as_str() {
+                    "operator_lt" => {
+                        let a = b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty);
+                        let c = b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty);
+                        if self.is_fast_f64_input(t_idx, target, a) && self.is_fast_f64_input(t_idx, target, c) {
+                            format!("({} < {})", self.emit_num(t_idx, target, a, arg_map), self.emit_num(t_idx, target, c, arg_map))
+                        } else {
+                            format!(
+                                "scratch_lt(&({}), &({}))",
+                                self.emit_val(t_idx, target, a, arg_map),
+                                self.emit_val(t_idx, target, c, arg_map)
+                            )
+                        }
+                    }
+                    "operator_gt" => {
+                        let a = b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty);
+                        let c = b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty);
+                        if self.is_fast_f64_input(t_idx, target, a) && self.is_fast_f64_input(t_idx, target, c) {
+                            format!("({} > {})", self.emit_num(t_idx, target, a, arg_map), self.emit_num(t_idx, target, c, arg_map))
+                        } else {
+                            format!(
+                                "scratch_gt(&({}), &({}))",
+                                self.emit_val(t_idx, target, a, arg_map),
+                                self.emit_val(t_idx, target, c, arg_map)
+                            )
+                        }
+                    }
+                    "operator_equals" => {
+                        let a = b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty);
+                        let c = b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty);
+                        if self.is_fast_f64_input(t_idx, target, a) && self.is_fast_f64_input(t_idx, target, c) {
+                            format!("({} == {})", self.emit_num(t_idx, target, a, arg_map), self.emit_num(t_idx, target, c, arg_map))
+                        } else {
+                            format!(
+                                "scratch_eq(&({}), &({}))",
+                                self.emit_val(t_idx, target, a, arg_map),
+                                self.emit_val(t_idx, target, c, arg_map)
+                            )
+                        }
+                    }
+                    "operator_and" => format!(
+                        "({} && {})",
+                        self.emit_bool(t_idx, target, b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_bool(t_idx, target, b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_or" => format!(
+                        "({} || {})",
+                        self.emit_bool(t_idx, target, b.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_bool(t_idx, target, b.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_not" => format!(
+                        "!({})",
+                        self.emit_bool(t_idx, target, b.inputs.get("OPERAND").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "operator_contains" => format!(
+                        "scratch_contains(&({}), &({}))",
+                        self.emit_str(t_idx, target, b.inputs.get("STRING1").unwrap_or(&Sb3Input::Empty), arg_map),
+                        self.emit_str(t_idx, target, b.inputs.get("STRING2").unwrap_or(&Sb3Input::Empty), arg_map),
+                    ),
+                    "data_listcontainsitem" => {
+                        if let Some(fld) = b.fields.get("LIST") {
+                            if let Some(l) = self.analyzed.resolve_list(t_idx, fld.id.as_deref(), &fld.value) {
+                                let inp = b.inputs.get("ITEM").unwrap_or(&Sb3Input::Empty);
+                                return match l.ty {
+                                    ListType::F64 => format!(
+                                        "(list_f64_find(&self.{}, {}) > 0.0)",
+                                        l.field_name,
+                                        self.emit_num(t_idx, target, inp, arg_map)
+                                    ),
+                                    ListType::Value => format!(
+                                        "(list_val_find(&self.{}, &({})) > 0.0)",
+                                        l.field_name,
+                                        self.emit_val(t_idx, target, inp, arg_map)
+                                    ),
+                                };
+                            }
+                        }
+                        "false".to_string()
+                    }
+                    "argument_reporter_boolean" | "argument_reporter_string_number" => {
+                        if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
+                            if let Some(pname) = arg_map.get(name) {
+                                return format!("{pname}.to_bool()");
+                            }
+                        }
+                        "false".to_string()
+                    }
+                    _ => "false".to_string(),
+                }
+            }
+            _ => "false".to_string(),
+        }
+    }
+
+    fn is_fast_f64_input(&self, t_idx: usize, target: &Sb3Target, input: &Sb3Input) -> bool {
+        match input {
+            Sb3Input::Number(_) => true,
+            Sb3Input::VarRef { id, name } => self
+                .analyzed
+                .resolve_var(t_idx, Some(id), name)
+                .map(|v| v.ty == VarType::F64)
+                .unwrap_or(false),
+            Sb3Input::BlockRef(bid) => {
+                let Some(b) = target.blocks.get(bid) else {
+                    return false;
+                };
+                match b.opcode.as_str() {
+                    "operator_add"
+                    | "operator_subtract"
+                    | "operator_multiply"
+                    | "operator_divide"
+                    | "operator_mod"
+                    | "operator_round"
+                    | "operator_mathop"
+                    | "operator_random"
+                    | "operator_length"
+                    | "data_lengthoflist"
+                    | "data_itemnumoflist"
+                    | "motion_xposition"
+                    | "motion_yposition"
+                    | "motion_direction"
+                    | "looks_size"
+                    | "sensing_timer" => true,
+                    "data_itemoflist" => b
+                        .fields
+                        .get("LIST")
+                        .and_then(|f| self.analyzed.resolve_list(t_idx, f.id.as_deref(), &f.value))
+                        .map(|l| l.ty == ListType::F64)
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn json_to_f64(v: &JsonValue) -> f64 {
+    v.as_f64().filter(|n| n.is_finite()).unwrap_or(0.0)
+}
+
+fn json_to_value_expr(v: &JsonValue) -> String {
+    match v {
+        JsonValue::Num(n) => format!("Value::Num({n:?}_f64)"),
+        JsonValue::Bool(b) => format!("Value::Bool({b})"),
+        JsonValue::Str(s) => format!("Value::Str({s:?}.to_string())"),
+        _ => "Value::Num(0.0)".to_string(),
+    }
+}
+
+fn sanitize_comment(s: &str) -> String {
+    s.replace('\n', " ").replace('\r', " ")
+}
+
+fn escape_fmt(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('{', "{{")
+        .replace('}', "}}")
+}
