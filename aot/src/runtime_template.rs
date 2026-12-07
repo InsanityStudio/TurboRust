@@ -407,20 +407,20 @@ impl TargetState {
     }
 }
 
-pub struct Rng(u64);
+pub struct Rng(std::cell::Cell<u64>);
 impl Rng {
-    pub fn new() -> Self { Self(0x9E3779B97F4A7C15) }
+    pub fn new() -> Self { Self(std::cell::Cell::new(0x9E3779B97F4A7C15)) }
     #[inline]
-    pub fn next_f64(&mut self) -> f64 {
-        let mut x = self.0;
+    pub fn next_f64(&self) -> f64 {
+        let mut x = self.0.get();
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        self.0 = x;
+        self.0.set(x);
         (x >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
     }
     #[inline]
-    pub fn random_range(&mut self, a: f64, b: f64) -> f64 {
+    pub fn random_range(&self, a: f64, b: f64) -> f64 {
         let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
         if lo.fract() == 0.0 && hi.fract() == 0.0 {
             lo + (self.next_f64() * (hi - lo + 1.0)).floor()

@@ -411,11 +411,11 @@ fn run_main() {
                         match l.ty {
                             ListType::F64 => {
                                 let e = self.emit_num(t_idx, target, inp, arg_map);
-                                self.line(&format!("self.{}.push({});", l.field_name, e));
+                                self.line(&format!("{{ let _v = {e}; self.{}.push(_v); }}", l.field_name));
                             }
                             ListType::Value => {
                                 let e = self.emit_val(t_idx, target, inp, arg_map);
-                                self.line(&format!("self.{}.push({});", l.field_name, e));
+                                self.line(&format!("{{ let _v = {e}; self.{}.push(_v); }}", l.field_name));
                             }
                         }
                     }
@@ -446,7 +446,7 @@ fn run_main() {
                                 ListType::F64 => "list_f64_delete",
                                 ListType::Value => "list_val_delete",
                             };
-                            self.line(&format!("{}(&mut self.{}, {});", helper, l.field_name, idx));
+                            self.line(&format!("{{ let _i = {idx}; {helper}(&mut self.{}, _i); }}", l.field_name));
                         }
                     }
                 }
@@ -467,15 +467,15 @@ fn run_main() {
                             ListType::F64 => {
                                 let it = self.emit_num(t_idx, target, item_inp, arg_map);
                                 self.line(&format!(
-                                    "list_f64_insert(&mut self.{}, {}, {});",
-                                    l.field_name, idx, it
+                                    "{{ let _i = {idx}; let _v = {it}; list_f64_insert(&mut self.{}, _i, _v); }}",
+                                    l.field_name
                                 ));
                             }
                             ListType::Value => {
                                 let it = self.emit_val(t_idx, target, item_inp, arg_map);
                                 self.line(&format!(
-                                    "list_val_insert(&mut self.{}, {}, {});",
-                                    l.field_name, idx, it
+                                    "{{ let _i = {idx}; let _v = {it}; list_val_insert(&mut self.{}, _i, _v); }}",
+                                    l.field_name
                                 ));
                             }
                         }
@@ -498,15 +498,15 @@ fn run_main() {
                             ListType::F64 => {
                                 let it = self.emit_num(t_idx, target, item_inp, arg_map);
                                 self.line(&format!(
-                                    "list_f64_replace(&mut self.{}, {}, {});",
-                                    l.field_name, idx, it
+                                    "{{ let _i = {idx}; let _v = {it}; list_f64_replace(&mut self.{}, _i, _v); }}",
+                                    l.field_name
                                 ));
                             }
                             ListType::Value => {
                                 let it = self.emit_val(t_idx, target, item_inp, arg_map);
                                 self.line(&format!(
-                                    "list_val_replace(&mut self.{}, {}, {});",
-                                    l.field_name, idx, it
+                                    "{{ let _i = {idx}; let _v = {it}; list_val_replace(&mut self.{}, _i, _v); }}",
+                                    l.field_name
                                 ));
                             }
                         }
