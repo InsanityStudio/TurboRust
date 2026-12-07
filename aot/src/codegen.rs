@@ -628,13 +628,15 @@ fn run_main() {
                     block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
                     arg_map,
                 );
-                self.line(&format!("while !({cond}) && !self.stopped {{"));
+                let bid_label = &block.id;
+                self.line(&format!("{{ let mut _wg: u64 = 0; let _wt = std::time::Instant::now(); while !({cond}) && !self.stopped {{"));
                 self.indent += 1;
+                self.line(&format!("_wg += 1; if (_wg & 65535) == 0 && _wt.elapsed().as_secs() >= 2 {{ eprintln!(\"[AOT] Loop guard broke repeat_until {} after {{}} iters (pen_lines={{}})\", _wg, self.pen.total_lines_ever); break; }}", escape_fmt(bid_label)));
                 if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
                     self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
                 }
                 self.indent -= 1;
-                self.line("}");
+                self.line("} }");
             }
             "control_while" => {
                 let cond = self.emit_bool(
@@ -643,13 +645,15 @@ fn run_main() {
                     block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
                     arg_map,
                 );
-                self.line(&format!("while ({cond}) && !self.stopped {{"));
+                let bid_label = &block.id;
+                self.line(&format!("{{ let mut _wg: u64 = 0; let _wt = std::time::Instant::now(); while ({cond}) && !self.stopped {{"));
                 self.indent += 1;
+                self.line(&format!("_wg += 1; if (_wg & 65535) == 0 && _wt.elapsed().as_secs() >= 2 {{ eprintln!(\"[AOT] Loop guard broke while {} after {{}} iters (pen_lines={{}})\", _wg, self.pen.total_lines_ever); break; }}", escape_fmt(bid_label)));
                 if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
                     self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
                 }
                 self.indent -= 1;
-                self.line("}");
+                self.line("} }");
             }
             "control_if" => {
                 let cond = self.emit_bool(
