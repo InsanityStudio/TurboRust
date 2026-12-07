@@ -241,6 +241,18 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("}\n");
 
+        self.line("pub fn broadcast_and_wait(&mut self, msg: &str) {");
+        self.indent += 1;
+        self.line("let _pending = std::mem::take(&mut self.pending_broadcasts);");
+        self.line("for _m in _pending {");
+        self.indent += 1;
+        self.line("if !self.stopped { self.broadcast(&_m); }");
+        self.indent -= 1;
+        self.line("}");
+        self.line("if !self.stopped { self.broadcast(msg); }");
+        self.indent -= 1;
+        self.line("}\n");
+
         self.line("pub fn broadcast(&mut self, msg: &str) {");
         self.indent += 1;
         self.line("match msg.to_lowercase().as_str() {");
@@ -1028,7 +1040,7 @@ fn run_main() {
                     block.inputs.get("BROADCAST_INPUT").unwrap_or(&Sb3Input::Empty),
                     arg_map,
                 );
-                self.line(&format!("self.broadcast(&({msg}));"));
+                self.line(&format!("self.broadcast_and_wait(&({msg}));"));
             }
             "motion_gotoxy" => {
                 let x = self.emit_num(t_idx, target, block.inputs.get("X").unwrap_or(&Sb3Input::Empty), arg_map);
