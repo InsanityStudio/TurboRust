@@ -686,6 +686,14 @@ class IrEncoder {
         if (op === InputOpcode.VAR_GET) {
             return n.variable && !this.strVarKeys.has(varKey(n.variable));
         }
+        if (op === InputOpcode.LIST_GET) {
+            if (!n.list || !n.list.id) return false;
+            const key = `${n.list.scope}:${n.list.id}`;
+            if (this.forcedValListKeys && this.forcedValListKeys.has(key)) return false;
+            const slot = this.listMap.get(key);
+            if (slot !== undefined && this.lists[slot].isValList) return false;
+            return true;
+        }
         if (op === InputOpcode.PROCEDURE_ARGUMENT) {
             return true;
         }
@@ -715,7 +723,6 @@ class IrEncoder {
             op === InputOpcode.OP_POW_10 ||
             op === InputOpcode.OP_RANDOM ||
             op === InputOpcode.OP_LENGTH ||
-            op === InputOpcode.LIST_GET ||
             op === InputOpcode.LIST_LENGTH ||
             op === InputOpcode.LIST_INDEX_OF ||
             op === InputOpcode.MOTION_X_GET ||
@@ -1147,7 +1154,7 @@ class IrEncoder {
             if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
                 return this.fail();
             }
-            if (isStringProducingInput(node.item)) {
+            if (isStringProducingInput(node.item) || !this.isGuaranteedNumeric(node.item)) {
                 const slot = this.getListSlot(node.list, true, true);
                 if (this.failed) return false;
                 return (
@@ -1167,7 +1174,7 @@ class IrEncoder {
         }
 
         case StackOpcode.LIST_ADD: {
-            if (isStringProducingInput(node.item)) {
+            if (isStringProducingInput(node.item) || !this.isGuaranteedNumeric(node.item)) {
                 const slot = this.getListSlot(node.list, true, true);
                 if (this.failed) return false;
                 return this.emitString(node.item) && (this.bytes.push(OP_LIST_PUSH_STR, slot), true);
@@ -1192,7 +1199,7 @@ class IrEncoder {
             if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
                 return this.fail();
             }
-            if (isStringProducingInput(node.item)) {
+            if (isStringProducingInput(node.item) || !this.isGuaranteedNumeric(node.item)) {
                 const slot = this.getListSlot(node.list, true, true);
                 if (this.failed) return false;
                 return (
@@ -1485,7 +1492,7 @@ class IrEncoder {
         // 2. Never WASM-compile string-parsing loops (`strOpsInLoops > 0`): V8's native
         //    inlined string ops beat WASM<->JS UTF-8 marshaling by 10-30x on parsers like
         //    Open City's `unpack tokens` (74,470 calls).
-        if (this.loopCount === 0) {
+        if (this.loopCount === 0 && this.blockCount < 16 && this.childProcs.length === 0) {
             this.failReason = 'no_loops';
             return null;
         }
@@ -1532,7 +1539,7 @@ class IrEncoder {
  *
  * Returns a factory wrapper `(jsFactory) => (thread) => fn` or `null` if ineligible.
  */
-export const tryCompileProcedureToWasm = (script, irProcedures = null, targetName = null) => {
+export const tryCompileProcedureToWasm = (script, irProcedures = null, targetName = null, extraStrVarKeys = null) => {
     if (
         !fastLists.isWasmReady() ||
         !script ||
@@ -1545,20 +1552,26 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         return null;
     }
 
+    const numParams = Array.isArray(script.arguments) ? script.arguments.length : 0;
+    if (numParams > 32) return null;
+
     // O(1) pre-filter using Rust `buildTargetIrGraphFast` metadata when available
+    // (still allow heavy non-loop / recursive rasterizers with >=6 top blocks or >=4 args)
     if (targetName && script.procedureCode && globalThis.__trIrGraphByTarget) {
         const procMap = globalThis.__trIrGraphByTarget.get(targetName);
         const meta = procMap && procMap.get(script.procedureCode);
-        if (meta && meta.loopCount === 0) {
+        if (meta && meta.loopCount === 0 && script.stack.blocks.length < 6 && numParams < 4) {
             return null;
         }
     }
 
-    const numParams = Array.isArray(script.arguments) ? script.arguments.length : 0;
-    if (numParams > 32) return null;
-
     const hasReturn = Boolean(script.return);
     const strVarKeys = scanStringVars(script.stack);
+    if (extraStrVarKeys) {
+        for (const k of extraStrVarKeys) {
+            strVarKeys.add(k);
+        }
+    }
     const runEncodePass = (forcedValListKeys) => {
         const enc = new IrEncoder(numParams, hasReturn, strVarKeys, forcedValListKeys);
         enc.irProcedures = irProcedures;
@@ -2312,6 +2325,8 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         };
 
         let jitDisabledForThread = false;
+        let promotedDispatch = null;
+        let varStrPromoteAttempted = Boolean(extraStrVarKeys && extraStrVarKeys.size >= 8);
         const entryVarSnapshot = nVars > 0 ? new Float64Array(nVars) : null;
         const coercedArgs = numParams > 0 ? new Float64Array(numParams) : null;
         const callArgsBuf = numParams > 3 ? new Array(2 + numParams) : null;
@@ -2328,7 +2343,39 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             return res;
         };
 
+        const tryPromoteStrVarsAndRun = (self, args) => {
+            if (!varStrPromoteAttempted) {
+                varStrPromoteAttempted = true;
+                const nextExtra = new Set(extraStrVarKeys || []);
+                let added = false;
+                for (let k = 0; k < nVars; k++) {
+                    const bv = boundVars[k].value;
+                    if (typeof bv === 'string' && bv !== '' && !Number.isFinite(+bv)) {
+                        const vk = varKey(varDescs[k]);
+                        if (vk && !nextExtra.has(vk)) {
+                            nextExtra.add(vk);
+                            added = true;
+                        }
+                    }
+                }
+                if (added) {
+                    const recompiled = tryCompileProcedureToWasm(script, irProcedures, targetName, nextExtra);
+                    if (recompiled) {
+                        const newFn = recompiled(jsFactoryOrGetter, isLazy)(thread);
+                        if (newFn && newFn._isWasmJit) {
+                            promotedDispatch = newFn;
+                            return promotedDispatch.apply(self, args);
+                        }
+                    }
+                }
+            }
+            return callJsTimed(self, args, 'var_str');
+        };
+
         const turborustWasmJitDispatch = function turborustWasmJitDispatch () {
+            if (promotedDispatch) {
+                return promotedDispatch.apply(this, arguments);
+            }
             if (jitDisabledForThread) {
                 return callJsTimed(this, arguments, 'disabled');
             }
@@ -2362,10 +2409,10 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     if (Number.isFinite(n)) {
                         entryVarSnapshot[i] = n;
                     } else {
-                        return callJsTimed(this, arguments, 'var_str');
+                        return tryPromoteStrVarsAndRun(this, arguments);
                     }
                 } else {
-                    return callJsTimed(this, arguments, 'var_str');
+                    return tryPromoteStrVarsAndRun(this, arguments);
                 }
             }
             const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
