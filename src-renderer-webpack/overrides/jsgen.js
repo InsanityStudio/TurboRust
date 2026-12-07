@@ -265,10 +265,10 @@ class JSGenerator {
             if (environment.supportsNullishCoalescing) {
                 if (node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
                     this.usesListTemp = true;
-                    return `((lt = ${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1), ${list}._trValListDirty ? listGet(${list}, lt + 1) : (lt >= 0 && lt < ${list}._trLen ? (lt < ${list}._trF64.length ? ${list}._trF64[lt] : listGet(${list}, lt + 1)) : (${list}._trLen < 0 ? (${list}._trJsValue[lt] ?? "") : "")))`;
+                    return `((lt = ${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1) >= 0 && lt < ${list}._trLen ? (lt < ${list}._trF64.length ? ${list}._trF64[lt] : listGet(${list}, lt + 1)) : (${list}._trLen < 0 ? (${list}._trJsValue[lt] ?? "") : ""))`;
                 }
                 if (node.index.isConstant('last')) {
-                    return `(${list}._trValListDirty ? listGet(${list}, "last") : (${list}._trLen > 0 ? (${list}._trLen <= ${list}._trF64.length ? ${list}._trF64[${list}._trLen - 1] : listGet(${list}, "last")) : (${list}._trLen < 0 ? (${list}._trJsValue[${list}._trJsValue.length - 1] ?? "") : "")))`;
+                    return `(${list}._trLen > 0 ? (${list}._trLen <= ${list}._trF64.length ? ${list}._trF64[${list}._trLen - 1] : listGet(${list}, "last")) : (${list}._trLen < 0 ? (${list}._trJsValue[${list}._trJsValue.length - 1] ?? "") : ""))`;
                 }
             }
             return `listGet(${list}, ${this.descendInput(node.index)})`;
@@ -277,7 +277,7 @@ class JSGenerator {
             return `(listFind(${this.referenceVariable(node.list)}, ${this.descendInput(node.item)}) + 1)`;
         case InputOpcode.LIST_LENGTH: {
             const list = this.referenceVariable(node.list);
-            return `(${list}._trValListDirty ? listLength(${list}) : (${list}._trLen >= 0 ? ${list}._trLen : ${list}._trJsValue.length))`;
+            return `(${list}._trLen >= 0 ? ${list}._trLen : ${list}._trJsValue.length)`;
         }
 
         case InputOpcode.LOOKS_SIZE_GET:
@@ -744,13 +744,13 @@ class JSGenerator {
             const v = this.localVariables.next();
             const isAlwaysNum = node.item.isAlwaysType(InputType.NUMBER);
             this.source += `const ${v} = ${this.descendInput(node.item)};\n`;
-            this.source += `if (!${list}._trValListDirty && ${list}._trLen >= 0 && ${list}._trLen < ${list}._trF64.length && ${isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`}) { ${list}._trF64[${list}._trLen++] = ${v}; ${list}._trMutated = 1; ${list}._trVersion++; ${list}._monitorUpToDate = false; } else { listAdd(${list}, ${v}); }\n`;
+            this.source += `if (${list}._trLen >= 0 && ${list}._trLen < ${list}._trF64.length && ${isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`}) { ${list}._trF64[${list}._trLen++] = ${v}; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else { listAdd(${list}, ${v}); }\n`;
             break;
         }
         case StackOpcode.LIST_DELETE: {
             const list = this.referenceVariable(node.list);
             if (node.index.isConstant('last')) {
-                this.source += `if (!${list}._trValListDirty && ${list}._trLen > 0) { ${list}._trLen--; ${list}._trMutated = 1; ${list}._trVersion++; ${list}._monitorUpToDate = false; } else { listPop(${list}); }\n`;
+                this.source += `if (${list}._trLen > 0) { ${list}._trLen--; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else { listPop(${list}); }\n`;
                 break;
             }
             if (node.index.isConstant(1)) {
@@ -763,7 +763,7 @@ class JSGenerator {
         }
         case StackOpcode.LIST_DELETE_ALL: {
             const list = this.referenceVariable(node.list);
-            this.source += `if (!${list}._trValListDirty && ${list}._trLen >= 0) { ${list}._trLen = 0; ${list}._trMutated = 1; ${list}._trVersion++; ${list}._monitorUpToDate = false; } else { listDeleteAll(${list}); }\n`;
+            this.source += `if (${list}._trLen >= 0) { ${list}._trLen = 0; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else { listDeleteAll(${list}); }\n`;
             break;
         }
         case StackOpcode.LIST_HIDE:
@@ -787,7 +787,7 @@ class JSGenerator {
                 const isAlwaysNum = node.item.isAlwaysType(InputType.NUMBER);
                 this.source += `const ${i} = ${this.descendInput(node.index.toType(InputType.NUMBER_INDEX))} - 1;\n`;
                 this.source += `const ${v} = ${this.descendInput(node.item)};\n`;
-                this.source += `if (!${list}._trValListDirty && ${i} >= 0 && ${i} < ${list}._trLen && ${i} < ${list}._trF64.length && ${isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`}) { ${list}._trF64[${i}] = ${v}; ${list}._trMutated = 1; ${list}._trVersion++; ${list}._monitorUpToDate = false; } else { listReplace(${list}, ${i} + 1, ${v}); }\n`;
+                this.source += `if (${i} >= 0 && ${i} < ${list}._trLen && ${i} < ${list}._trF64.length && ${isAlwaysNum ? `(${v} - ${v}) === 0` : `typeof ${v} === "number" && (${v} - ${v}) === 0`}) { ${list}._trF64[${i}] = ${v}; ${list}._trMutated = 1; ${list}._monitorUpToDate = false; } else { listReplace(${list}, ${i} + 1, ${v}); }\n`;
             } else {
                 this.source += `listReplace(${list}, ${this.descendInput(node.index)}, ${this.descendInput(node.item)});\n`;
             }

@@ -244,73 +244,11 @@ const getStringPool = () => {
         try {
             sharedStringPool = new StringPool();
             fastLists.syncAllViewsAfterJit();
-            if (typeof fastLists.registerValListPool === 'function') {
-                fastLists.registerValListPool(sharedStringPool);
-            }
-            if (typeof fastLists.registerValListFlushHandler === 'function') {
-                fastLists.registerValListFlushHandler((list) => {
-                    if (!sharedStringPool || !list || list._trValListHandle < 0) return;
-                    if (list._trValListEpoch !== sharedStringPool.val_list_epoch()) return;
-                    const handle = list._trValListHandle;
-                    const len = sharedStringPool.len_val_list(handle);
-                    const outArr = new Array(len);
-                    for (let k = 0; k < len; k++) {
-                        outArr[k] = sharedStringPool.val_list_item_is_str(handle, k)
-                            ? sharedStringPool.val_list_item_str(handle, k)
-                            : sharedStringPool.val_list_item_num(handle, k);
-                    }
-                    fastLists.setListValue(list, outArr);
-                    // setListValue bumped _trVersion; sync _trValListVersion so subsequent WASM calls don't re-copy!
-                    list._trValListVersion = list._trVersion;
-                });
-            }
         } catch (_) {
             sharedStringPool = null;
         }
     }
     return sharedStringPool;
-};
-
-/**
- * Ensures a Scratch list is synced into its persistent Rust NaN-boxed `val_list`
- * handle (only copying when JS mutated the list or the StringPool epoch rotated)
- * and binds it to WASM JIT slot `slot` in O(1).
- */
-const ensureValListSyncedAndBound = (strPool, slot, list) => {
-    const epoch = strPool.val_list_epoch();
-    let handle = list._trValListHandle;
-    if (handle === undefined || handle < 0 || list._trValListEpoch !== epoch) {
-        handle = strPool.alloc_val_list();
-        list._trValListHandle = handle;
-        list._trValListEpoch = epoch;
-        list._trValListVersion = -1;
-    }
-    if (list._trValListVersion !== list._trVersion) {
-        strPool.clear_val_list(handle);
-        if (list._trLen >= 0) {
-            fastLists.syncAllViewsAfterJit();
-            const f64 = list._trF64;
-            const len = list._trLen;
-            for (let k = 0; k < len; k++) {
-                strPool.push_val_list_num(handle, f64[k]);
-            }
-        } else {
-            const arr = list._trJsValue;
-            if (Array.isArray(arr)) {
-                for (let k = 0; k < arr.length; k++) {
-                    const item = arr[k];
-                    if (typeof item === 'number' && Number.isFinite(item)) {
-                        strPool.push_val_list_num(handle, item);
-                    } else {
-                        strPool.push_val_list_str(handle, String(item));
-                    }
-                }
-            }
-        }
-        list._trValListVersion = list._trVersion;
-        list._trValListDirty = false;
-    }
-    strPool.bind_val_list_slot(slot, handle);
 };
 
 const varKey = (variable) => (variable ? `${variable.scope}:${variable.id}` : '');
@@ -1487,31 +1425,31 @@ class IrEncoder {
 
     finalize () {
         if (this.failed) return null;
-        // Cost-model guards:
-        // 1. Require at least 1 loop so tiny non-loop helpers stay inlined in V8.
-        // 2. Never WASM-compile string-parsing loops (`strOpsInLoops > 0`): V8's native
-        //    inlined string ops beat WASM<->JS UTF-8 marshaling by 10-30x on parsers like
-        //    Open City's `unpack tokens` (74,470 calls).
-        if (this.loopCount === 0 && this.blockCount < 16 && this.childProcs.length === 0) {
+        // Strict v1.9 cost-model guards — only WASM-compile procedures that genuinely
+        // beat V8 TurboFan (tight pure-numeric loops with inline FastListStore f64 memory):
+        // 1. Require at least 1 loop (non-loop helpers stay inlined in V8).
+        // 2. Keep string / mixed-list procedures in V8 (V8 inlines string/array ops in 1-2
+        //    instructions, beating cross-module WASM imports + StringPool HashMap by 5-10x).
+        // 3. Keep procedures with un-inlined JS `callp` bounce-backs in V8 (small helpers
+        //    <=64 blocks are still inlined directly into WASM!).
+        if (this.loopCount === 0) {
             this.failReason = 'no_loops';
             return null;
         }
-        if (this.strOpsInLoops > 0) {
-            this.failReason = 'str_ops_in_loops';
+        if (this.usesStrings || this.strVars.length > 0) {
+            this.failReason = 'v8_faster:strings';
             return null;
         }
-        // If any list mixed FastListStore ops with string/val_list ops, collect its key so
-        // Pass 2 re-encodes ALL ops on that list as unified NaN-boxed Rust `val_list` ops.
-        const mixedKeys = new Set();
+        if (this.childProcs.length > 0) {
+            this.failReason = 'v8_faster:callp';
+            return null;
+        }
         for (let i = 0; i < this.lists.length; i++) {
             const l = this.lists[i];
-            if (l.isValList && l.usedFastListOp) {
-                mixedKeys.add(l.key);
+            if (l.isValList || l.hasStrings) {
+                this.failReason = 'v8_faster:mixed_list';
+                return null;
             }
-        }
-        if (mixedKeys.size > 0) {
-            this.mixedValListKeys = mixedKeys;
-            return null;
         }
         this.bytes[0] = this.numParams;
         this.bytes[1] = this.vars.length;
@@ -1528,7 +1466,7 @@ class IrEncoder {
             keyConsts: this.keyConsts,
             lists: this.lists,
             childProcs: this.childProcs,
-            usesStrings: this.usesStrings
+            usesStrings: false
         };
     }
 }
@@ -1539,13 +1477,7 @@ class IrEncoder {
  *
  * Returns a factory wrapper `(jsFactory) => (thread) => fn` or `null` if ineligible.
  */
-export const tryCompileProcedureToWasm = (
-    script,
-    irProcedures = null,
-    targetName = null,
-    extraStrVarKeys = null,
-    extraValListKeys = null
-) => {
+export const tryCompileProcedureToWasm = (script, irProcedures = null, targetName = null) => {
     if (
         !fastLists.isWasmReady() ||
         !script ||
@@ -1562,33 +1494,26 @@ export const tryCompileProcedureToWasm = (
     if (numParams > 32) return null;
 
     // O(1) pre-filter using Rust `buildTargetIrGraphFast` metadata when available
-    // (still allow heavy non-loop / recursive rasterizers with >=6 top blocks or >=4 args)
     if (targetName && script.procedureCode && globalThis.__trIrGraphByTarget) {
         const procMap = globalThis.__trIrGraphByTarget.get(targetName);
         const meta = procMap && procMap.get(script.procedureCode);
-        if (meta && meta.loopCount === 0 && script.stack.blocks.length < 6 && numParams < 4) {
+        if (meta && meta.loopCount === 0) {
             return null;
         }
     }
 
     const hasReturn = Boolean(script.return);
     const strVarKeys = scanStringVars(script.stack);
-    if (extraStrVarKeys) {
-        for (const k of extraStrVarKeys) {
-            strVarKeys.add(k);
-        }
+    if (strVarKeys.size > 0) {
+        return null;
     }
-    const runEncodePass = (forcedValListKeys) => {
-        const enc = new IrEncoder(numParams, hasReturn, strVarKeys, forcedValListKeys);
-        enc.irProcedures = irProcedures;
-        if (script.procedureVariant) {
-            enc.inlineVariantSet.add(script.procedureVariant);
-        }
-        return enc;
-    };
 
     const procLabel = script.procedureCode || script.procedureVariant || 'wasm_proc';
-    let encoder = runEncodePass(extraValListKeys || null);
+    const encoder = new IrEncoder(numParams, hasReturn, strVarKeys, null);
+    encoder.irProcedures = irProcedures;
+    if (script.procedureVariant) {
+        encoder.inlineVariantSet.add(script.procedureVariant);
+    }
     if (!encoder.emitStack(script.stack)) {
         if (encoder.failReason) {
             recordJitRejected(procLabel, encoder.failReason);
@@ -1596,24 +1521,9 @@ export const tryCompileProcedureToWasm = (
         return null;
     }
 
-    let encoded = encoder.finalize();
-    if (!encoded && encoder.mixedValListKeys && encoder.mixedValListKeys.size > 0) {
-        // Pass 2: re-encode with all mixed/string lists pinned to unified NaN-boxed Rust `val_list`s
-        const mergedValLists = new Set(extraValListKeys || []);
-        for (const k of encoder.mixedValListKeys) {
-            mergedValLists.add(k);
-        }
-        encoder = runEncodePass(mergedValLists);
-        if (!encoder.emitStack(script.stack)) {
-            if (encoder.failReason) {
-                recordJitRejected(procLabel, encoder.failReason);
-            }
-            return null;
-        }
-        encoded = encoder.finalize();
-    }
+    const encoded = encoder.finalize();
     if (!encoded) {
-        if (encoder.failReason && encoder.failReason !== 'no_loops') {
+        if (encoder.failReason && encoder.failReason !== 'no_loops' && !encoder.failReason.startsWith('v8_faster:')) {
             recordJitRejected(procLabel, encoder.failReason);
         }
         return null;
@@ -2013,11 +1923,7 @@ export const tryCompileProcedureToWasm = (
                 }
                 if (!childIsWasm) {
                     for (let i = 0; i < nLists; i++) {
-                        const desc = listDescs[i];
-                        if (desc.isValList && desc.mutated && hasDirectWasmValLists) {
-                            boundLists[i]._trValListDirty = true;
-                            boundLists[i]._monitorUpToDate = false;
-                        } else if (!desc.isValList && desc.hasNumeric) {
+                        if (listDescs[i].hasNumeric) {
                             fastLists.syncListFromWasmAfterJit(boundLists[i]);
                         }
                     }
@@ -2039,10 +1945,7 @@ export const tryCompileProcedureToWasm = (
                     afterView[i] = typeof boundVars[i].value === 'number' ? boundVars[i].value : (+boundVars[i].value || 0);
                 }
                 for (let i = 0; i < nLists; i++) {
-                    const desc = listDescs[i];
-                    if (desc.isValList && hasDirectWasmValLists) {
-                        ensureValListSyncedAndBound(strPool, i, boundLists[i]);
-                    } else if (!desc.isValList && desc.hasNumeric) {
+                    if (listDescs[i].hasNumeric) {
                         if (childIsWasm) {
                             store.write_jit_list_meta(i, boundLists[i]._trHandle);
                         } else if (fastLists.syncListToWasmForJit(boundLists[i])) {
@@ -2273,44 +2176,19 @@ export const tryCompileProcedureToWasm = (
                 if (boundWasmPenSkin || deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
                 runtime.startHats('event_whenbroadcastreceived', {BROADCAST_OPTION: strPool.get(h)});
             },
-            // --- v8 Unified NaN-boxed mixed/string lists (direct WASM-to-WASM!) ---
-            vlgetn: hasDirectWasmValLists ? rawWasm.jit_vlist_get_num : (slot, idx1) => {
-                const v = fastLists.listGet(boundLists[slot], idx1);
-                const n = Number(v);
-                return Number.isFinite(n) ? n : 0;
-            },
-            vlsetn: hasDirectWasmValLists ? rawWasm.jit_vlist_set_num : (slot, idx1, val) => {
-                fastLists.listReplace(boundLists[slot], idx1, val);
-            },
-            vlpushn: hasDirectWasmValLists ? rawWasm.jit_vlist_push_num : (slot, val) => {
-                fastLists.listAdd(boundLists[slot], val);
-            },
-            vlinsn: hasDirectWasmValLists ? rawWasm.jit_vlist_insert_num : (slot, idx1, val) => {
-                fastLists.listInsert(boundLists[slot], idx1, val);
-            },
-            vlinss: hasDirectWasmValLists ? rawWasm.jit_vlist_insert_str : (slot, idx1, h) => {
-                if (!strPool) return;
-                fastLists.listInsert(boundLists[slot], idx1, strPool.get(h));
-            },
-            vldel: hasDirectWasmValLists ? rawWasm.jit_vlist_delete : (slot, idx1) => {
-                fastLists.listDelete(boundLists[slot], idx1, false);
-            },
-            vldelall: hasDirectWasmValLists ? rawWasm.jit_vlist_delete_all : (slot) => {
-                fastLists.listDeleteAll(boundLists[slot]);
-            },
-            vllen: hasDirectWasmValLists ? rawWasm.jit_vlist_len : (slot) => fastLists.listLength(boundLists[slot]),
-            vlidxn: hasDirectWasmValLists ? rawWasm.jit_vlist_index_of_num : (slot, val) => (
-                fastLists.listFind0(boundLists[slot], val) + 1
-            ),
-            vlidxs: hasDirectWasmValLists ? rawWasm.jit_vlist_index_of_str : (slot, h) => (
-                strPool ? fastLists.listFind0(boundLists[slot], strPool.get(h)) + 1 : 0
-            ),
-            vlcontn: hasDirectWasmValLists ? rawWasm.jit_vlist_contains_num : (slot, val) => (
-                fastLists.listContains(boundLists[slot], val) ? 1 : 0
-            ),
-            vlconts: hasDirectWasmValLists ? rawWasm.jit_vlist_contains_str : (slot, h) => (
-                strPool && fastLists.listContains(boundLists[slot], strPool.get(h)) ? 1 : 0
-            )
+            // --- v8 Unified list imports (kept as no-op stubs for v1.8.1 .wasm ABI compatibility) ---
+            vlgetn: noopZero,
+            vlsetn: noopZero,
+            vlpushn: noopZero,
+            vlinsn: noopZero,
+            vlinss: noopZero,
+            vldel: noopZero,
+            vldelall: noopZero,
+            vllen: noopZero,
+            vlidxn: noopZero,
+            vlidxs: noopZero,
+            vlcontn: noopZero,
+            vlconts: noopZero
         };
 
         let runWasm;
@@ -2321,7 +2199,7 @@ export const tryCompileProcedureToWasm = (
             return getJsFn();
         }
 
-        const anyListMutated = listDescs.some(l => l.mutated && !l.isValList && l.hasNumeric) || childProcVariants.length > 0;
+        const anyListMutated = listDescs.some(l => l.mutated && l.hasNumeric);
         let cachedBuf = null;
         let cachedVarsView = null;
         let cachedVarsPtr = 0;
@@ -2337,9 +2215,6 @@ export const tryCompileProcedureToWasm = (
         };
 
         let jitDisabledForThread = false;
-        let promotedDispatch = null;
-        let varStrPromoteAttempted = Boolean(extraStrVarKeys && extraStrVarKeys.size >= 8);
-        let valListPromoteAttempted = Boolean(extraValListKeys && extraValListKeys.size >= 16);
         const entryVarSnapshot = nVars > 0 ? new Float64Array(nVars) : null;
         const coercedArgs = numParams > 0 ? new Float64Array(numParams) : null;
         const callArgsBuf = numParams > 3 ? new Array(2 + numParams) : null;
@@ -2356,82 +2231,7 @@ export const tryCompileProcedureToWasm = (
             return res;
         };
 
-        const tryPromoteStrVarsAndRun = (self, args) => {
-            if (!varStrPromoteAttempted) {
-                varStrPromoteAttempted = true;
-                const nextExtra = new Set(extraStrVarKeys || []);
-                let added = false;
-                for (let k = 0; k < nVars; k++) {
-                    const bv = boundVars[k].value;
-                    if (typeof bv === 'string' && bv !== '' && !Number.isFinite(+bv)) {
-                        const vk = varKey(varDescs[k]);
-                        if (vk && !nextExtra.has(vk)) {
-                            nextExtra.add(vk);
-                            added = true;
-                        }
-                    }
-                }
-                if (added) {
-                    const recompiled = tryCompileProcedureToWasm(
-                        script,
-                        irProcedures,
-                        targetName,
-                        nextExtra,
-                        extraValListKeys
-                    );
-                    if (recompiled) {
-                        const newFn = recompiled(jsFactoryOrGetter, isLazy)(thread);
-                        if (newFn && newFn._isWasmJit) {
-                            promotedDispatch = newFn;
-                            return promotedDispatch.apply(self, args);
-                        }
-                    }
-                }
-            }
-            return callJsTimed(self, args, 'var_str');
-        };
-
-        const tryPromoteValListsAndRun = (self, args) => {
-            if (!valListPromoteAttempted) {
-                valListPromoteAttempted = true;
-                const nextExtraLists = new Set(extraValListKeys || []);
-                let added = false;
-                for (let k = 0; k < nLists; k++) {
-                    const desc = listDescs[k];
-                    if (!desc.isValList && desc.hasNumeric) {
-                        const bl = boundLists[k];
-                        if (bl._trValListDirty || !fastLists.syncListToWasmForJit(bl)) {
-                            if (desc.key && !nextExtraLists.has(desc.key)) {
-                                nextExtraLists.add(desc.key);
-                                added = true;
-                            }
-                        }
-                    }
-                }
-                if (added) {
-                    const recompiled = tryCompileProcedureToWasm(
-                        script,
-                        irProcedures,
-                        targetName,
-                        extraStrVarKeys,
-                        nextExtraLists
-                    );
-                    if (recompiled) {
-                        const newFn = recompiled(jsFactoryOrGetter, isLazy)(thread);
-                        if (newFn && newFn._isWasmJit) {
-                            promotedDispatch = newFn;
-                            return promotedDispatch.apply(self, args);
-                        }
-                    }
-                }
-            }
-            return callJsTimed(self, args, 'list_has_str');
-        };
-
         const turborustWasmJitDispatch = function turborustWasmJitDispatch () {
-            if (promotedDispatch) {
-                return promotedDispatch.apply(this, arguments);
-            }
             if (jitDisabledForThread) {
                 return callJsTimed(this, arguments, 'disabled');
             }
@@ -2465,24 +2265,20 @@ export const tryCompileProcedureToWasm = (
                     if (Number.isFinite(n)) {
                         entryVarSnapshot[i] = n;
                     } else {
-                        return tryPromoteStrVarsAndRun(this, arguments);
+                        return callJsTimed(this, arguments, 'var_str');
                     }
                 } else {
-                    return tryPromoteStrVarsAndRun(this, arguments);
+                    return callJsTimed(this, arguments, 'var_str');
                 }
             }
             const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
-            const poolMark = (strPool && activePoolDepth === 0) ? strPool.mark() : 0;
-            if (strPool) activePoolDepth++;
             let storeBound = false;
-            let strPoolBound = false;
             let ranWasm = false;
             try {
                 for (let i = 0; i < nLists; i++) {
-                    const desc = listDescs[i];
-                    if (!desc.isValList && desc.hasNumeric) {
+                    if (listDescs[i].hasNumeric) {
                         if (!fastLists.syncListToWasmForJit(boundLists[i])) {
-                            return tryPromoteValListsAndRun(this, arguments);
+                            return callJsTimed(this, arguments, 'list_has_str');
                         }
                     }
                 }
@@ -2497,9 +2293,7 @@ export const tryCompileProcedureToWasm = (
                 }
                 for (let i = 0; i < nLists; i++) {
                     const desc = listDescs[i];
-                    if (desc.isValList && hasDirectWasmValLists) {
-                        ensureValListSyncedAndBound(strPool, i, boundLists[i]);
-                    } else if (!desc.isValList && desc.hasNumeric) {
+                    if (desc.hasNumeric) {
                         store.write_jit_list_meta(i, boundLists[i]._trHandle);
                     } else if (typeof store.write_jit_list_len === 'function') {
                         store.write_jit_list_len(i, fastLists.listLength(boundLists[i]));
@@ -2509,10 +2303,6 @@ export const tryCompileProcedureToWasm = (
                 if (hasDirectWasmLists) {
                     store.bind_for_jit();
                     storeBound = true;
-                }
-                if (hasDirectWasmStrings) {
-                    strPool.bind_for_jit();
-                    strPoolBound = true;
                 }
                 tryBindWasmPen();
 
@@ -2535,7 +2325,7 @@ export const tryCompileProcedureToWasm = (
                     ret = runWasm.apply(null, callArgsBuf);
                 }
 
-                if (anyListMutated || strPool) {
+                if (anyListMutated) {
                     fastLists.syncAllViewsAfterJit();
                 }
                 if (nVars > 0) {
@@ -2549,11 +2339,7 @@ export const tryCompileProcedureToWasm = (
                 }
                 for (let i = 0; i < nLists; i++) {
                     const desc = listDescs[i];
-                    if (desc.isValList && desc.mutated && hasDirectWasmValLists) {
-                        // Zero-copy exit: keep list in Rust `val_list`; JS reads/writes it in O(1) directly!
-                        boundLists[i]._trValListDirty = true;
-                        boundLists[i]._monitorUpToDate = false;
-                    } else if (!desc.isValList && desc.mutated && desc.hasNumeric) {
+                    if (desc.mutated && desc.hasNumeric) {
                         fastLists.syncListFromWasmAfterJit(boundLists[i]);
                     }
                 }
@@ -2570,15 +2356,6 @@ export const tryCompileProcedureToWasm = (
                 }
                 if (storeBound) {
                     store.unbind_for_jit();
-                }
-                if (strPoolBound) {
-                    strPool.unbind_for_jit();
-                }
-                if (strPool) {
-                    activePoolDepth--;
-                    if (activePoolDepth === 0 && poolMark > 0) {
-                        strPool.reset_to_mark(poolMark);
-                    }
                 }
                 if (ranWasm && t0 > 0) {
                     const dt = performance.now() - t0;
