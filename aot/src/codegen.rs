@@ -347,7 +347,7 @@ fn run_main() {
     }
 
     let mut state = Box::new(ProjectState::new());
-    state.forever_limit = 1;
+    state.forever_limit = bench_ticks;
     let t_init = std::time::Instant::now();
     state.run_green_flag();
     let init_ms = t_init.elapsed().as_secs_f64() * 1000.0;
@@ -1198,9 +1198,12 @@ fn run_main() {
                         "false".to_string()
                     }
                     "argument_reporter_boolean" | "argument_reporter_string_number" => {
-                        if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
+                        if let Some(name) = b.fields.get("VALUE").map(|f| f.value.as_str()) {
                             if let Some(pname) = arg_map.get(name) {
                                 return format!("{pname}.to_bool()");
+                            }
+                            if name == "is compiled?" || name == "is TurboWarp?" {
+                                return "true".to_string();
                             }
                         }
                         "false".to_string()
