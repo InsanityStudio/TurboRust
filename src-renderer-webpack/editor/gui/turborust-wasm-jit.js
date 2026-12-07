@@ -326,18 +326,35 @@ const collectWrittenVars = (stack, out = new Set()) => {
 const scanStringVars = (stack, externalWrittenVars = null) => {
     const strVars = new Set();
     const emptyTrackedVars = new Set();
+    const nonTagVars = new Set();
+    const tagCandidates = new Map(); // vk -> Map<lower, orig>
     const reasons = new Set();
     const writtenVars = externalWrittenVars || collectWrittenVars(stack);
     const addStrVar = (variable, reason) => {
-        strVars.add(varKey(variable));
+        const vk = varKey(variable);
+        strVars.add(vk);
+        nonTagVars.add(vk);
         if (reason) reasons.add(reason);
+    };
+    const addTagConst = (vk, rawStr) => {
+        let m = tagCandidates.get(vk);
+        if (!m) {
+            m = new Map();
+            tagCandidates.set(vk, m);
+        }
+        const lower = String(rawStr).toLowerCase();
+        if (!m.has(lower)) m.set(lower, String(rawStr));
     };
     const walkInput = (inp, expectStr, reason = '') => {
         if (!inp || !inp.inputs) return;
         const op = inp.opcode;
         const n = inp.inputs;
-        if (op === InputOpcode.VAR_GET && expectStr && n.variable) {
-            addStrVar(n.variable, reason || 'expect_str');
+        if (op === InputOpcode.VAR_GET && n.variable) {
+            const vk = varKey(n.variable);
+            nonTagVars.add(vk);
+            if (expectStr) {
+                addStrVar(n.variable, reason || 'expect_str');
+            }
             return;
         }
         if (op === InputOpcode.OP_JOIN) {
@@ -366,21 +383,27 @@ const scanStringVars = (stack, externalWrittenVars = null) => {
                 const vk = varKey(n.left.inputs.variable);
                 if (isEmptyStrConst(n.right)) {
                     if (writtenVars.has(vk)) emptyTrackedVars.add(vk);
+                    addTagConst(vk, '');
                     return;
                 }
                 if (!writtenVars.has(vk)) {
                     return; // Hoisted as read-only eq_const boolean!
                 }
+                addTagConst(vk, n.right.inputs.value);
+                return;
             }
             if (rightIsVar && isNonNumericStrConst(n.left)) {
                 const vk = varKey(n.right.inputs.variable);
                 if (isEmptyStrConst(n.left)) {
                     if (writtenVars.has(vk)) emptyTrackedVars.add(vk);
+                    addTagConst(vk, '');
                     return;
                 }
                 if (!writtenVars.has(vk)) {
                     return; // Hoisted as read-only eq_const boolean!
                 }
+                addTagConst(vk, n.left.inputs.value);
+                return;
             }
             const leftStr = isStringProducingInput(n.left);
             const rightStr = isStringProducingInput(n.right);
@@ -409,15 +432,26 @@ const scanStringVars = (stack, externalWrittenVars = null) => {
             const op = b.opcode;
             const n = b.inputs;
             if (op === StackOpcode.VAR_SET && n.variable) {
+                const vk = varKey(n.variable);
                 if (isEmptyStrConst(n.value)) {
-                    emptyTrackedVars.add(varKey(n.variable));
+                    emptyTrackedVars.add(vk);
+                    addTagConst(vk, '');
                     continue;
                 }
+                if (isNonNumericStrConst(n.value)) {
+                    addTagConst(vk, n.value.inputs.value);
+                    continue;
+                }
+                nonTagVars.add(vk);
                 const isStrVal = isStringProducingInput(n.value);
                 if (isStrVal) {
                     addStrVar(n.variable, `set:${describeStringInputReason(n.value)}`);
                 }
                 walkInput(n.value, isStrVal, isStrVal ? `set:${describeStringInputReason(n.value)}` : '');
+            } else if (op === StackOpcode.CONTROL_FOR && n.variable) {
+                nonTagVars.add(varKey(n.variable));
+                walkInput(n.count, false);
+                walkStack(n.do);
             } else if (op === StackOpcode.CONTROL_IF_ELSE) {
                 walkInput(n.condition, false);
                 walkStack(n.whenTrue);
@@ -442,9 +476,29 @@ const scanStringVars = (stack, externalWrittenVars = null) => {
         }
     };
     walkStack(stack);
+
+    // Promote pure mutable constant-string enum vars (never used in arithmetic/non-const contexts)
+    // to tagVars; any mutable variable that mixed non-empty string constants with math stays in strVars.
+    const tagVars = new Map();
+    for (const [vk, constMap] of tagCandidates.entries()) {
+        const hasNonEmpty = Array.from(constMap.keys()).some(k => k !== '');
+        if (!hasNonEmpty) continue; // handled by emptyTrackedVars / eq_const
+        if (!nonTagVars.has(vk) && !strVars.has(vk)) {
+            const lower = Array.from(constMap.keys());
+            const orig = lower.map(k => constMap.get(k));
+            tagVars.set(vk, {lower, orig});
+            emptyTrackedVars.delete(vk);
+        } else {
+            strVars.add(vk);
+            const firstConst = Array.from(constMap.values()).find(s => s !== '') || '';
+            reasons.add(`mixed_tag(${firstConst.slice(0, 8)})`);
+        }
+    }
+
     strVars._reasons = reasons;
     strVars._emptyTracked = emptyTrackedVars;
     strVars._writtenVars = writtenVars;
+    strVars._tagVars = tagVars;
     return strVars;
 };
 
@@ -530,11 +584,20 @@ class IrEncoder {
         this.usesStrings = false;
         this.failed = false;
         this.failReason = '';
+        this.usesStringsReason = '';
         this.mixedValListKeys = null;
         this.inlineArgStack = [];
         this.inlineVariantSet = new Set();
         this.emptyTrackedVars = new Set();
         this.writtenVarKeys = new Set();
+        this.tagVars = new Map();
+    }
+
+    markUsesStrings (reason) {
+        this.usesStrings = true;
+        if (!this.usesStringsReason && reason) {
+            this.usesStringsReason = reason;
+        }
     }
 
     fail (reason = '') {
@@ -578,10 +641,10 @@ class IrEncoder {
 
     addStrConst (str) {
         const s = String(str);
-        this.usesStrings = true;
+        this.markUsesStrings(`str_const(${s.slice(0, 8)})`);
         let idx = this.strConstMap.get(s);
         if (idx === undefined) {
-            if (this.strConsts.length >= 65535) return (this.fail(), 0);
+            if (this.strConsts.length >= 65535) return (this.fail('max_str_consts'), 0);
             idx = this.strConsts.length;
             this.strConsts.push(s);
             this.strConstMap.set(s, idx);
@@ -600,7 +663,7 @@ class IrEncoder {
         const s = String(keyName);
         let idx = this.keyConstMap.get(s);
         if (idx === undefined) {
-            if (this.keyConsts.length >= 255) return (this.fail(), 0);
+            if (this.keyConsts.length >= 255) return (this.fail('max_key_consts'), 0);
             idx = this.keyConsts.length;
             this.keyConsts.push(s);
             this.keyConstMap.set(s, idx);
@@ -662,9 +725,34 @@ class IrEncoder {
         return slot;
     }
 
+    getTagVarSlot (variable, rawStr) {
+        if (!variable || !variable.id || variable.isCloud) return (this.fail('cloud_or_bad_var'), {slot: 0, tagId: -1});
+        const vk = varKey(variable);
+        const info = this.tagVars.get(vk);
+        if (!info) return (this.fail('missing_tag_var'), {slot: 0, tagId: -1});
+        const key = `__tr_tag:${vk}`;
+        let slot = this.varMap.get(key);
+        if (slot === undefined) {
+            if (this.vars.length >= 246) return (this.fail('max_vars'), {slot: 0, tagId: -1});
+            slot = this.vars.length;
+            this.vars.push({
+                scope: variable.scope,
+                id: variable.id,
+                name: variable.name,
+                trKind: 'tag_str',
+                tagLowerTable: info.lower,
+                tagTable: info.orig
+            });
+            this.varMap.set(key, slot);
+        }
+        const lower = String(rawStr).toLowerCase();
+        const tagId = info.lower.indexOf(lower);
+        return {slot, tagId};
+    }
+
     getStrVarSlot (variable) {
         if (!variable || !variable.id || variable.isCloud) return (this.fail('cloud_or_bad_strvar'), 0);
-        this.usesStrings = true;
+        this.markUsesStrings(`str_var(${variable.name || variable.id})`);
         const key = varKey(variable);
         let slot = this.strVarMap.get(key);
         if (slot === undefined) {
@@ -682,7 +770,7 @@ class IrEncoder {
         const forcedVal = Boolean(this.forcedValListKeys && this.forcedValListKeys.has(key));
         const isVal = Boolean(isStr || forcedVal);
         if (isVal) {
-            this.usesStrings = true;
+            this.markUsesStrings(`val_list(${list.name || list.id})`);
         }
         let slot = this.listMap.get(key);
         if (slot === undefined) {
@@ -815,8 +903,8 @@ class IrEncoder {
     }
 
     emitString (input) {
-        if (this.failed || !input) return this.fail();
-        this.usesStrings = true;
+        if (this.failed || !input) return this.fail('bad_str_input');
+        this.markUsesStrings(`str:${input.opcode}`);
         const op = input.opcode;
         const node = input.inputs;
 
@@ -1115,6 +1203,12 @@ class IrEncoder {
             if (leftIsVar && isNonNumericStrConst(node.right)) {
                 const v = node.left.inputs.variable;
                 const vk = varKey(v);
+                if (this.tagVars.has(vk)) {
+                    const {slot, tagId} = this.getTagVarSlot(v, node.right.inputs.value);
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, slot);
+                    return this.emitConst(tagId) && (this.bytes.push(OP_EQ), true);
+                }
                 if (isEmptyStrConst(node.right) && this.emptyTrackedVars.has(vk)) {
                     const eSlot = this.getEmptyFlagSlot(v);
                     if (this.failed) return false;
@@ -1131,6 +1225,12 @@ class IrEncoder {
             if (rightIsVar && isNonNumericStrConst(node.left)) {
                 const v = node.right.inputs.variable;
                 const vk = varKey(v);
+                if (this.tagVars.has(vk)) {
+                    const {slot, tagId} = this.getTagVarSlot(v, node.left.inputs.value);
+                    if (this.failed) return false;
+                    this.bytes.push(OP_GET_VAR, slot);
+                    return this.emitConst(tagId) && (this.bytes.push(OP_EQ), true);
+                }
                 if (isEmptyStrConst(node.left) && this.emptyTrackedVars.has(vk)) {
                     const eSlot = this.getEmptyFlagSlot(v);
                     if (this.failed) return false;
@@ -1274,6 +1374,12 @@ class IrEncoder {
                 const slot = this.getStrVarSlot(node.variable);
                 if (this.failed) return false;
                 return this.emitString(node.value) && (this.bytes.push(OP_STR_SET_VAR, slot), true);
+            }
+            if (node.variable && this.tagVars.has(varKey(node.variable))) {
+                if (!isNonNumericStrConst(node.value)) return this.fail('tag_var_non_const');
+                const {slot, tagId} = this.getTagVarSlot(node.variable, node.value.inputs.value);
+                if (this.failed) return false;
+                return this.emitConst(tagId) && (this.bytes.push(OP_SET_VAR, slot), true);
             }
             const slot = this.getVarSlot(node.variable);
             if (this.failed) return false;
@@ -1722,6 +1828,7 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
     }
 
     const spriteEmptyTracked = new Set();
+    const spriteTagVars = new Map();
     let eligible = [];
     for (let i = 0; i < variants.length; i++) {
         const v = variants[i];
@@ -1738,6 +1845,22 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
         if (sv.size > 0) continue;
         if (sv._emptyTracked) {
             for (const ek of sv._emptyTracked) spriteEmptyTracked.add(ek);
+        }
+        if (sv._tagVars) {
+            for (const [vk, info] of sv._tagVars.entries()) {
+                let cur = spriteTagVars.get(vk);
+                if (!cur) {
+                    cur = {lower: [...info.lower], orig: [...info.orig]};
+                    spriteTagVars.set(vk, cur);
+                } else {
+                    for (let j = 0; j < info.lower.length; j++) {
+                        if (!cur.lower.includes(info.lower[j])) {
+                            cur.lower.push(info.lower[j]);
+                            cur.orig.push(info.orig[j]);
+                        }
+                    }
+                }
+            }
         }
         eligible.push(v);
     }
@@ -1777,6 +1900,7 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
             enc.irProcedures = irProcedures;
             enc.writtenVarKeys = spriteWrittenVars;
             enc.emptyTrackedVars = spriteEmptyTracked;
+            enc.tagVars = spriteTagVars;
             enc.inlineVariantSet.add(v);
             const ok = enc.emitStack(p.stack) &&
                 !enc.failed &&
@@ -1828,6 +1952,7 @@ const getSpriteMultiWasmBundle = (irProcedures) => {
         enc.irProcedures = irProcedures;
         enc.writtenVarKeys = spriteWrittenVars;
         enc.emptyTrackedVars = spriteEmptyTracked;
+        enc.tagVars = spriteTagVars;
         enc.inlineVariantSet.add(v);
         if (!enc.emitStack(p.stack) || enc.failed || finalShared.vars.length > 246 || finalShared.lists.length > 64) {
             spriteMultiWasmCache.set(irProcedures, null);
@@ -1993,13 +2118,12 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         encoder.irProcedures = irProcedures;
         if (strVarKeys._writtenVars) encoder.writtenVarKeys = strVarKeys._writtenVars;
         if (strVarKeys._emptyTracked) encoder.emptyTrackedVars = strVarKeys._emptyTracked;
+        if (strVarKeys._tagVars) encoder.tagVars = strVarKeys._tagVars;
         if (script.procedureVariant) {
             encoder.inlineVariantSet.add(script.procedureVariant);
         }
         if (!encoder.emitStack(script.stack)) {
-            if (encoder.failReason) {
-                recordJitRejected(procLabel, encoder.failReason);
-            }
+            recordJitRejected(procLabel, encoder.failReason || 'emit_fail');
             return null;
         }
 
@@ -2009,6 +2133,9 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 if (encoder.failReason === 'v8_faster:callp') {
                     const kids = encoder.childProcs.map(c => c.variant).slice(0, 3).join(',');
                     recordJitRejected(procLabel, `v8_faster:callp(${kids})`);
+                } else if (encoder.failReason === 'v8_faster:strings') {
+                    const sr = encoder.usesStringsReason ? `(${encoder.usesStringsReason})` : '';
+                    recordJitRejected(procLabel, `v8_faster:strings${sr}`);
                 } else if (encoder.failReason !== 'no_loops' || script.stack.blocks.length >= 6 || numParams >= 4) {
                     recordJitRejected(procLabel, encoder.failReason);
                 }
@@ -2746,6 +2873,11 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     entryVarSnapshot[i] = v === '' ? 1 : 0;
                     continue;
                 }
+                if (desc.trKind === 'tag_str') {
+                    const lower = (typeof v === 'string' ? v : '' + v).toLowerCase();
+                    entryVarSnapshot[i] = desc.tagLowerTable.indexOf(lower);
+                    continue;
+                }
                 if (typeof v === 'number') {
                     entryVarSnapshot[i] = v;
                 } else if (typeof v === 'boolean') {
@@ -2826,6 +2958,12 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                         const desc = varDescs[i];
                         if (desc.trKind === 'eq_const') continue;
                         const outV = varsViewOut[i];
+                        if (desc.trKind === 'tag_str') {
+                            if (outV !== entryVarSnapshot[i] && outV >= 0 && outV < desc.tagTable.length) {
+                                boundVars[i].value = desc.tagTable[outV];
+                            }
+                            continue;
+                        }
                         if (desc.trKind === 'is_empty') {
                             if (outV === 1) {
                                 boundVars[i].value = '';
