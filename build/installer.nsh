@@ -8,6 +8,13 @@ SetDateSave off
 !include LogicLib.nsh
 
 !ifndef BUILD_UNINSTALLER
+  ; Stream files directly from the installer into $INSTDIR instead of extracting
+  ; app-64.7z + 7z-out (~480 MB) into $PLUGINSDIR on C:\Users\...\AppData\Local\Temp.
+  ; This allows installing/upgrading to another drive (e.g. D:\) even when C: is low on space.
+  !ifndef APP_BUILD_DIR
+    !define APP_BUILD_DIR "${PROJECT_DIR}/dist/win-unpacked"
+  !endif
+
   Var /GLOBAL TR_OptionsDialog
   Var /GLOBAL TR_DesktopShortcutCheckbox
   Var /GLOBAL TR_CreateDesktopShortcut
@@ -71,6 +78,13 @@ SetDateSave off
     ${EndIf}
   !macroend
 !else
+  !macro customRemoveFiles
+    ; Delete installed files in place instead of renaming them into $PLUGINSDIR\old-install
+    ; on C:, which fails across drives (e.g. D:\ -> C:\) or when C: is low on free space.
+    SetOutPath $TEMP
+    RMDir /r $INSTDIR
+  !macroend
+
   !macro customUnInstall
     Delete "$DESKTOP\${SHORTCUT_NAME}.lnk"
     System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'

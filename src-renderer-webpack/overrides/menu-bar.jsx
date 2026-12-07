@@ -52,7 +52,7 @@ import {
     setTimeTravel
 } from 'scratch-gui/src/reducers/time-travel';
 import {
-    LoadingStates,
+    LoadingState,
     autoUpdateProject,
     getIsUpdating,
     getIsShowingProject,
@@ -120,6 +120,7 @@ import {notScratchDesktop} from 'scratch-gui/src/lib/isScratchDesktop.js';
 import {APP_NAME} from 'scratch-gui/src/lib/brand.js';
 import TurboRustLogWidget from '../editor/gui/turborust-log-widget.jsx';
 import LoadScratchModal from '../editor/gui/turborust-load-scratch-modal.jsx';
+import {recordDiag} from '../editor/gui/turborust-diagnostics.js';
 
 const ariaMessages = defineMessages({
     tutorials: {
@@ -309,7 +310,9 @@ class MenuBar extends React.Component {
         if (typeof EditorPreload === 'undefined' || typeof EditorPreload.loadScratchProject !== 'function') {
             throw new Error('Loading from Scratch is only available in the desktop app.');
         }
+        recordDiag('info', 'ScratchLoader', `Fetching Scratch project ${projectId} metadata & JSON...`);
         const result = await EditorPreload.loadScratchProject(projectId);
+        recordDiag('info', 'ScratchLoader', `Downloaded project "${result.title || projectId}" (${result.data ? result.data.byteLength : 0} bytes)`);
         const readyToReplaceProject = this.props.confirmReadyToReplaceProject(
             this.props.intl.formatMessage(sharedMessages.replaceProjectWarning)
         );
@@ -329,6 +332,7 @@ class MenuBar extends React.Component {
                 setTimeout(resolve, 100);
             });
             this.props.vm.quit();
+            recordDiag('info', 'ScratchLoader', `Calling vm.loadProject for Scratch project ${projectId}...`);
             await this.props.vm.loadProject(result.data);
             const title = (result.title || projectId || '').substring(0, 100);
             if (title) {
@@ -339,11 +343,13 @@ class MenuBar extends React.Component {
                 this.props.vm.renderer.draw();
             }
             loadingSuccess = true;
+            recordDiag('info', 'ScratchLoader', `Successfully loaded Scratch project ${projectId} ("${title}")`);
         } catch (error) {
             console.error(error);
+            recordDiag('error', 'ScratchLoader', `Failed to load Scratch project ${projectId}: ${error && error.message ? error.message : String(error)}`, error && error.stack ? error.stack : '');
             this.props.onLoadingFailed(error);
         } finally {
-            this.props.onLoadingFinished(LoadingStates.LOADING_VM_FILE_UPLOAD, loadingSuccess);
+            this.props.onLoadingFinished(LoadingState.LOADING_VM_FILE_UPLOAD, loadingSuccess);
         }
     }
     handleClickSeeCommunity (waitForUpdate) {

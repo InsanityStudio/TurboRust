@@ -13,6 +13,7 @@ const MODULE_OVERRIDES = new Map([
     ['node_modules/scratch-gui/src/lib/themes/accent/rainbow.js', 'src-renderer-webpack/overrides/accent-rainbow.js'],
     ['node_modules/scratch-gui/src/components/menu-bar/tw-theme-accent.jsx', 'src-renderer-webpack/overrides/tw-theme-accent.jsx'],
     ['node_modules/scratch-gui/src/components/menu-bar/menu-bar.jsx', 'src-renderer-webpack/overrides/menu-bar.jsx'],
+    ['node_modules/scratch-gui/src/components/loader/loader.jsx', 'src-renderer-webpack/overrides/loader.jsx'],
     ['node_modules/scratch-gui/src/components/tw-settings-modal/settings-modal.jsx', 'src-renderer-webpack/overrides/settings-modal.jsx'],
     ['node_modules/scratch-gui/src/components/tw-invalid-embed/invalid-embed.css', 'src-renderer-webpack/overrides/invalid-embed.css'],
     ['node_modules/scratch-gui/src/lib/libraries/extensions/gallery/gallery.svg', 'src-renderer-webpack/overrides/gallery.svg'],
