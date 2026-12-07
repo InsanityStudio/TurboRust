@@ -7,21 +7,29 @@ use crate::sb3::{Sb3Block, Sb3Input, Sb3Project, Sb3Target};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-pub fn generate_rust(proj: &Sb3Project, analyzed: &AnalyzedProject) -> String {
+pub fn generate_rust(
+    proj: &Sb3Project,
+    analyzed: &AnalyzedProject,
+    blob_filename: Option<&str>,
+) -> (String, Vec<u8>) {
     let mut g = Codegen {
         proj,
         analyzed,
         out: String::with_capacity(64 * 1024),
+        blob: Vec::new(),
+        blob_filename,
         indent: 0,
     };
     g.emit_program();
-    g.out
+    (g.out, g.blob)
 }
 
 struct Codegen<'a> {
     proj: &'a Sb3Project,
     analyzed: &'a AnalyzedProject,
     out: String,
+    blob: Vec<u8>,
+    blob_filename: Option<&'a str>,
     indent: usize,
 }
 
@@ -40,6 +48,12 @@ impl<'a> Codegen<'a> {
         );
         self.out.push_str(RUNTIME_RS);
         self.out.push('\n');
+
+        let use_blob = self.blob_filename.is_some()
+            && self.analyzed.lists.values().any(|l| !l.init.is_empty());
+        if let (true, Some(fname)) = (use_blob, self.blob_filename) {
+            self.line(&format!("static LISTS_BLOB: &[u8] = include_bytes!({fname:?});\n"));
+        }
 
         // 1. ProjectState struct
         self.line("pub struct ProjectState {");
@@ -72,6 +86,9 @@ impl<'a> Codegen<'a> {
         self.indent += 1;
         self.line("pub fn new() -> Self {");
         self.indent += 1;
+        if use_blob {
+            self.line("let mut _blob = BlobReader::new(LISTS_BLOB);");
+        }
         self.line("Self {");
         self.indent += 1;
         self.line("targets: [");
@@ -103,6 +120,41 @@ impl<'a> Codegen<'a> {
         for l in self.analyzed.lists.values() {
             let init_expr = if l.init.is_empty() {
                 "Vec::new()".to_string()
+            } else if use_blob {
+                self.blob.extend_from_slice(&(l.init.len() as u32).to_le_bytes());
+                match l.ty {
+                    ListType::F64 => {
+                        for it in &l.init {
+                            self.blob.extend_from_slice(&json_to_f64(it).to_le_bytes());
+                        }
+                        "_blob.read_f64_list()".to_string()
+                    }
+                    ListType::Value => {
+                        for it in &l.init {
+                            match it {
+                                JsonValue::Num(n) => {
+                                    self.blob.push(0);
+                                    self.blob.extend_from_slice(&n.to_le_bytes());
+                                }
+                                JsonValue::Bool(b) => {
+                                    self.blob.push(1);
+                                    self.blob.push(if *b { 1 } else { 0 });
+                                }
+                                JsonValue::Str(s) => {
+                                    self.blob.push(2);
+                                    let bytes = s.as_bytes();
+                                    self.blob.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                                    self.blob.extend_from_slice(bytes);
+                                }
+                                _ => {
+                                    self.blob.push(0);
+                                    self.blob.extend_from_slice(&0.0_f64.to_le_bytes());
+                                }
+                            }
+                        }
+                        "_blob.read_val_list()".to_string()
+                    }
+                }
             } else {
                 let items: Vec<String> = l
                     .init

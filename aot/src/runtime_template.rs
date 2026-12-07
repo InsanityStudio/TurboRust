@@ -429,4 +429,64 @@ impl Rng {
         }
     }
 }
+
+pub struct BlobReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BlobReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    #[inline]
+    fn read_u32(&mut self) -> u32 {
+        let b = &self.data[self.pos..self.pos + 4];
+        self.pos += 4;
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    #[inline]
+    fn read_f64(&mut self) -> f64 {
+        let b = &self.data[self.pos..self.pos + 8];
+        self.pos += 8;
+        f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+
+    pub fn read_f64_list(&mut self) -> Vec<f64> {
+        let len = self.read_u32() as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.read_f64());
+        }
+        out
+    }
+
+    pub fn read_val_list(&mut self) -> Vec<Value> {
+        let len = self.read_u32() as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let tag = self.data[self.pos];
+            self.pos += 1;
+            match tag {
+                0 => out.push(Value::Num(self.read_f64())),
+                1 => {
+                    let b = self.data[self.pos] != 0;
+                    self.pos += 1;
+                    out.push(Value::Bool(b));
+                }
+                _ => {
+                    let slen = self.read_u32() as usize;
+                    let s = std::str::from_utf8(&self.data[self.pos..self.pos + slen])
+                        .unwrap_or("")
+                        .to_string();
+                    self.pos += slen;
+                    out.push(Value::Str(s));
+                }
+            }
+        }
+        out
+    }
+}
 "#;

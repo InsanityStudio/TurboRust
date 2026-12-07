@@ -107,7 +107,6 @@ fn run_cli() {
         }
     }
 
-    let rs_code = codegen::generate_rust(&proj, &analyzed);
     let rs_path = out_rs.unwrap_or_else(|| {
         let stem = input_path
             .file_stem()
@@ -115,26 +114,42 @@ fn run_cli() {
             .unwrap_or("project");
         PathBuf::from(format!("{stem}_aot.rs"))
     });
+    let blob_path = rs_path.with_extension("bin");
+    let blob_fname = blob_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lists.bin")
+        .to_string();
 
+    let (rs_code, blob_bytes) = codegen::generate_rust(&proj, &analyzed, Some(&blob_fname));
+    if !blob_bytes.is_empty() {
+        if let Err(e) = std::fs::write(&blob_path, &blob_bytes) {
+            eprintln!("Failed to write '{}': {e}", blob_path.display());
+            std::process::exit(1);
+        }
+    }
     if let Err(e) = std::fs::write(&rs_path, &rs_code) {
         eprintln!("Failed to write '{}': {e}", rs_path.display());
         std::process::exit(1);
     }
     println!(
-        "Generated native Rust source: {} ({} KB)",
+        "Generated native Rust source: {} ({} KB) + list blob ({} KB)",
         rs_path.display(),
-        rs_code.len() / 1024
+        rs_code.len() / 1024,
+        blob_bytes.len() / 1024
     );
 
     if do_build {
-        let bin_path = rs_path.with_extension(if cfg!(windows) { "exe" } else { "bin" });
-        println!("Compiling with rustc -C opt-level=3 ...");
+        let bin_path = rs_path.with_extension(if cfg!(windows) { "exe" } else { "out" });
+        println!("Compiling with rustc -C opt-level=3 -C codegen-units=16 ...");
         let t0 = std::time::Instant::now();
         let status = Command::new("rustc")
             .arg("--crate-name")
             .arg("turborust_project")
             .arg("-C")
             .arg("opt-level=3")
+            .arg("-C")
+            .arg("codegen-units=16")
             .arg(&rs_path)
             .arg("-o")
             .arg(&bin_path)
@@ -171,7 +186,7 @@ mod tests {
     fn compile_and_run_json(json_src: &str) -> String {
         let proj = sb3::parse_project_json(json_src).expect("parse_project_json");
         let analyzed = analyze::analyze_project(&proj);
-        let rs_code = codegen::generate_rust(&proj, &analyzed);
+        let (rs_code, _blob) = codegen::generate_rust(&proj, &analyzed, None);
 
         let tmp_dir = std::env::temp_dir();
         let stamp = std::time::SystemTime::now()
