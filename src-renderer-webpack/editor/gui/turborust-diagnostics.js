@@ -23,6 +23,7 @@ let currentFps = 0;
 let lastSlowLogTime = 0;
 
 const jitCompiledProcs = new Set();
+const jitRejectedProcs = new Map();
 let jitErrorCount = 0;
 let lazyHydratedCount = 0;
 let lazyTotalCount = 0;
@@ -71,6 +72,13 @@ export const recordDiag = (level, source, message, detail = '') => {
 export const recordJitCompiled = (procName) => {
     if (procName) {
         jitCompiledProcs.add(procName);
+        jitRejectedProcs.delete(procName);
+    }
+};
+
+export const recordJitRejected = (procName, reason) => {
+    if (procName && reason && jitRejectedProcs.size < 40 && !jitCompiledProcs.has(procName)) {
+        jitRejectedProcs.set(procName, String(reason));
     }
 };
 
@@ -91,6 +99,7 @@ export const recordLazySkinHydrated = () => {
 
 export const resetProjectDiagCounters = () => {
     jitCompiledProcs.clear();
+    jitRejectedProcs.clear();
     jitErrorCount = 0;
     lazyTotalCount = 0;
     lazyHydratedCount = 0;
@@ -459,6 +468,13 @@ export const formatDiagnosticsReport = (vm) => {
             : ['Unbaked Live Stacks: none']),
         ...(prof.recentLongTasks.length > 0
             ? ['Recent Long Tasks (>50ms):', ...prof.recentLongTasks.map(lt => `  ${lt.ts} ${lt.ms}ms (${lt.attr})`)]
+            : []),
+        ...(jitRejectedProcs.size > 0
+            ? [
+                '',
+                `--- WASM JIT Rejections (${jitRejectedProcs.size} skipped) ---`,
+                ...Array.from(jitRejectedProcs.entries()).slice(0, 20).map(([p, r]) => `  ${p}: ${r}`)
+            ]
             : []),
         '',
         '--- Active Threads ---',

@@ -20,9 +20,17 @@ pub use ir_opt::{
     fold_numeric_op, jit_acos, jit_asin, jit_atan, jit_cos, jit_exp, jit_ln, jit_log10, jit_pow10,
     jit_sin, jit_tan,
 };
-pub use pen::PenBuffer;
+pub use pen::{
+    jit_pen_chg_x, jit_pen_chg_y, jit_pen_get_a, jit_pen_get_b, jit_pen_get_diam, jit_pen_get_g,
+    jit_pen_get_r, jit_pen_get_x, jit_pen_get_y, jit_pen_set_color_num, jit_pen_set_down,
+    jit_pen_set_size, jit_pen_set_x, jit_pen_set_xy, jit_pen_set_y, jit_pen_sync_xy,
+    jit_pen_unbind, PenBuffer,
+};
 pub use spatial::{compute_transforms_batch, SpatialGrid};
-pub use strings::StringPool;
+pub use strings::{
+    jit_str_contains, jit_str_eq, jit_str_from_f64, jit_str_join, jit_str_len, jit_str_letter,
+    jit_str_to_bool, jit_str_to_f64, StringPool,
+};
 use spatial::QuantizedColorMask;
 
 /// Compile a TurboRust compact numeric IR stream into a valid WebAssembly 1.0 `.wasm` module
@@ -312,6 +320,8 @@ pub struct FastListStore {
     jit_vars: Vec<f64>,
     /// Shared `(ptr, len)` descriptor table for up to 64 lists accessed by JIT procedures.
     jit_lists: Vec<i32>,
+    /// Maps JIT list slot index (0..63) -> FastListStore handle for direct WASM-to-WASM list ops.
+    jit_slot_handles: Vec<u32>,
 }
 
 impl FastListStore {
@@ -353,6 +363,25 @@ impl FastListStore {
             free_slots: Vec::new(),
             jit_vars: vec![0.0f64; 512],
             jit_lists: vec![0i32; 128],
+            jit_slot_handles: vec![u32::MAX; 64],
+        }
+    }
+
+    pub fn bind_for_jit(&mut self) {
+        unsafe {
+            ACTIVE_LIST_STORE_PTR = self as *mut FastListStore as usize;
+            ACTIVE_LIST_STORE_DEPTH += 1;
+        }
+    }
+
+    pub fn unbind_for_jit(&mut self) {
+        unsafe {
+            if ACTIVE_LIST_STORE_DEPTH > 0 {
+                ACTIVE_LIST_STORE_DEPTH -= 1;
+            }
+            if ACTIVE_LIST_STORE_DEPTH == 0 {
+                ACTIVE_LIST_STORE_PTR = 0;
+            }
         }
     }
 
@@ -371,9 +400,13 @@ impl FastListStore {
     }
 
     pub fn write_jit_list_meta(&mut self, slot: u32, handle: u32) {
-        let s = (slot as usize) * 2;
+        let slot_idx = slot as usize;
+        let s = slot_idx * 2;
         if s + 1 >= self.jit_lists.len() {
             return;
+        }
+        if slot_idx < self.jit_slot_handles.len() {
+            self.jit_slot_handles[slot_idx] = handle;
         }
         let (ptr, len) = match self.slot_ref(handle as usize) {
             Some(list) => (list.data.as_ptr() as i32, list.data.len() as i32),
@@ -776,6 +809,127 @@ impl FastListStore {
             Some(list) => list.data.iter().copied().sum(),
             None => 0.0,
         }
+    }
+}
+
+static mut ACTIVE_LIST_STORE_PTR: usize = 0;
+static mut ACTIVE_LIST_STORE_DEPTH: u32 = 0;
+
+#[inline]
+unsafe fn active_store_mut() -> Option<&'static mut FastListStore> {
+    if ACTIVE_LIST_STORE_PTR == 0 {
+        None
+    } else {
+        Some(&mut *(ACTIVE_LIST_STORE_PTR as *mut FastListStore))
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_list_push(slot: i32, val: f64) {
+    unsafe {
+        let Some(store) = active_store_mut() else { return };
+        let s = slot as usize;
+        if s >= store.jit_slot_handles.len() {
+            return;
+        }
+        let handle = store.jit_slot_handles[s];
+        if handle == u32::MAX {
+            return;
+        }
+        store.push_item_by_handle(handle, val);
+        store.write_jit_list_meta(slot as u32, handle);
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_list_delete(slot: i32, idx1: f64) {
+    unsafe {
+        let Some(store) = active_store_mut() else { return };
+        let s = slot as usize;
+        if s >= store.jit_slot_handles.len() {
+            return;
+        }
+        let handle = store.jit_slot_handles[s];
+        if handle == u32::MAX {
+            return;
+        }
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx >= 0 {
+            store.delete_item_by_handle(handle, idx as usize);
+            store.write_jit_list_meta(slot as u32, handle);
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_list_insert(slot: i32, idx1: f64, val: f64) {
+    unsafe {
+        let Some(store) = active_store_mut() else { return };
+        let s = slot as usize;
+        if s >= store.jit_slot_handles.len() {
+            return;
+        }
+        let handle = store.jit_slot_handles[s];
+        if handle == u32::MAX {
+            return;
+        }
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx >= 0 {
+            store.insert_item_by_handle(handle, idx as usize, val);
+            store.write_jit_list_meta(slot as u32, handle);
+        }
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_list_delete_all(slot: i32) {
+    unsafe {
+        let Some(store) = active_store_mut() else { return };
+        let s = slot as usize;
+        if s >= store.jit_slot_handles.len() {
+            return;
+        }
+        let handle = store.jit_slot_handles[s];
+        if handle == u32::MAX {
+            return;
+        }
+        store.clear_list_by_handle(handle);
+        store.write_jit_list_meta(slot as u32, handle);
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_list_index_of(slot: i32, val: f64) -> f64 {
+    unsafe {
+        let Some(store) = active_store_mut() else { return 0.0 };
+        let s = slot as usize;
+        if s >= store.jit_slot_handles.len() {
+            return 0.0;
+        }
+        let handle = store.jit_slot_handles[s];
+        if handle == u32::MAX {
+            return 0.0;
+        }
+        let len = store.length_by_handle(handle);
+        let idx0 = store.index_of_synced_by_handle(handle, len, true, val);
+        if idx0 >= 0 { (idx0 + 1) as f64 } else { 0.0 }
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_list_contains(slot: i32, val: f64) -> i32 {
+    unsafe {
+        let Some(store) = active_store_mut() else { return 0 };
+        let s = slot as usize;
+        if s >= store.jit_slot_handles.len() {
+            return 0;
+        }
+        let handle = store.jit_slot_handles[s];
+        if handle == u32::MAX {
+            return 0;
+        }
+        let len = store.length_by_handle(handle);
+        if store.index_of_synced_by_handle(handle, len, true, val) >= 0 { 1 } else { 0 }
     }
 }
 
@@ -1245,5 +1399,51 @@ mod tests {
         assert_eq!(res, 1);
         assert_eq!(batch.instance_count(), 1);
         assert_eq!(batch.float_len(), 19);
+    }
+
+    #[test]
+    fn direct_wasm_to_wasm_list_string_and_pen_helpers() {
+        // FastListStore direct WASM-to-WASM ops
+        let mut store = FastListStore::new();
+        let h = store.get_or_create_handle("l_test");
+        store.write_jit_list_meta(0, h);
+        store.bind_for_jit();
+        jit_list_push(0, 10.0);
+        jit_list_push(0, 20.0);
+        jit_list_insert(0, 2.0, 15.0);
+        assert_eq!(jit_list_index_of(0, 15.0), 2.0);
+        assert_eq!(jit_list_contains(0, 20.0), 1);
+        jit_list_delete(0, 1.0);
+        assert_eq!(jit_list_index_of(0, 15.0), 1.0);
+        jit_list_delete_all(0);
+        assert_eq!(jit_list_contains(0, 15.0), 0);
+        store.unbind_for_jit();
+
+        // StringPool direct WASM-to-WASM ops
+        let mut pool = StringPool::new();
+        let a = pool.intern("Hello ");
+        let b = pool.intern("Rust");
+        pool.bind_for_jit();
+        let joined = jit_str_join(a, b);
+        assert_eq!(jit_str_len(joined), 10.0);
+        assert_eq!(jit_str_contains(joined, b), 1);
+        assert_eq!(jit_str_to_bool(joined), 1);
+        let num_h = jit_str_from_f64(42.0);
+        assert_eq!(jit_str_to_f64(num_h), 42.0);
+        pool.unbind_for_jit();
+
+        // PenBuffer direct WASM-to-WASM ops
+        let mut pen = PenBuffer::new();
+        pen.bind_for_jit(0.0, 0.0, 1, 1.0, 0.0, 0.0, 1.0, 2.0, 1.0, 1, 240.0, 180.0);
+        assert_eq!(jit_pen_set_xy(10.0, 20.0), 1);
+        assert_eq!(jit_pen_chg_x(5.0), 1);
+        assert_eq!(jit_pen_set_color_num(0x00FF80 as f64), 1);
+        assert_eq!(jit_pen_set_size(4.0), 1);
+        assert_eq!(jit_pen_get_x(), 15.0);
+        assert_eq!(jit_pen_get_y(), 20.0);
+        assert_eq!(pen.line_count(), 2);
+        let dirty = jit_pen_unbind();
+        assert_eq!(dirty & 0b111, 0b111);
+        assert_eq!(jit_pen_set_xy(1.0, 2.0), 0);
     }
 }

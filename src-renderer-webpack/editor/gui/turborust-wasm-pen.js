@@ -28,6 +28,13 @@ export const createWasmPenBuffer = () => {
             pushLine (x0, y0, x1, y1, r, g, b, a, diameter, quality) {
                 return buf.push_line(x0, y0, x1, y1, r, g, b, a, diameter, quality);
             },
+            bindForJit (x, y, penDown, r, g, b, a, diameter, quality, fencing, halfW, halfH) {
+                if (typeof buf.bind_for_jit === 'function') {
+                    buf.bind_for_jit(x, y, penDown, r, g, b, a, diameter, quality, fencing, halfW, halfH);
+                    return true;
+                }
+                return false;
+            },
             floatLen () {
                 return buf.float_len();
             },

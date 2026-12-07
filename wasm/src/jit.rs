@@ -216,6 +216,14 @@ const FN_MSTEP: u32 = 71;
 const FN_SDIST: u32 = 72;
 const FN_STOUCHOBJ: u32 = 73;
 const FN_STOUCHCOL: u32 = 74;
+// v5 Direct WASM-to-WASM Pen fast-path imports (75..81):
+const FN_JSETXY: u32 = 75;
+const FN_JSETX: u32 = 76;
+const FN_JSETY: u32 = 77;
+const FN_JCHGX: u32 = 78;
+const FN_JCHGY: u32 = 79;
+const FN_JPCOLOR: u32 = 80;
+const FN_JPSIZE: u32 = 81;
 
 fn write_uleb(out: &mut Vec<u8>, mut val: u32) {
     loop {
@@ -822,17 +830,75 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
             OP_MOTION_GET_X => emit_call(&mut body, FN_GET_X),
             OP_MOTION_GET_Y => emit_call(&mut body, FN_GET_Y),
             OP_MOTION_GET_DIR => emit_call(&mut body, FN_GET_DIR),
-            OP_MOTION_SET_X => emit_call(&mut body, FN_SET_X),
-            OP_MOTION_SET_Y => emit_call(&mut body, FN_SET_Y),
-            OP_MOTION_SET_XY => emit_call(&mut body, FN_SET_XY),
-            OP_MOTION_CHANGE_X => emit_call(&mut body, FN_CHG_X),
-            OP_MOTION_CHANGE_Y => emit_call(&mut body, FN_CHG_Y),
+            OP_MOTION_SET_X => {
+                emit_local_tee(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_JSETX);
+                body.push(0x45); // i32.eqz
+                body.push(0x04);
+                body.push(BLOCK_VOID);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_SET_X);
+                body.push(0x0B);
+            }
+            OP_MOTION_SET_Y => {
+                emit_local_tee(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_JSETY);
+                body.push(0x45);
+                body.push(0x04);
+                body.push(BLOCK_VOID);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_SET_Y);
+                body.push(0x0B);
+            }
+            OP_MOTION_SET_XY => {
+                emit_local_set(&mut body, tmp_f64_b);
+                emit_local_set(&mut body, tmp_f64_a);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_local_get(&mut body, tmp_f64_b);
+                emit_call(&mut body, FN_JSETXY);
+                body.push(0x45);
+                body.push(0x04);
+                body.push(BLOCK_VOID);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_local_get(&mut body, tmp_f64_b);
+                emit_call(&mut body, FN_SET_XY);
+                body.push(0x0B);
+            }
+            OP_MOTION_CHANGE_X => {
+                emit_local_tee(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_JCHGX);
+                body.push(0x45);
+                body.push(0x04);
+                body.push(BLOCK_VOID);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_CHG_X);
+                body.push(0x0B);
+            }
+            OP_MOTION_CHANGE_Y => {
+                emit_local_tee(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_JCHGY);
+                body.push(0x45);
+                body.push(0x04);
+                body.push(BLOCK_VOID);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_CHG_Y);
+                body.push(0x0B);
+            }
             OP_MOTION_SET_DIR => emit_call(&mut body, FN_SET_DIR),
             OP_PEN_DOWN => emit_call(&mut body, FN_PEN_DOWN),
             OP_PEN_UP => emit_call(&mut body, FN_PEN_UP),
             OP_PEN_CLEAR => emit_call(&mut body, FN_PEN_CLEAR),
             OP_PEN_STAMP => emit_call(&mut body, FN_PEN_STAMP),
-            OP_PEN_SET_SIZE => emit_call(&mut body, FN_PEN_SIZE),
+            OP_PEN_SET_SIZE => {
+                emit_local_tee(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_JPSIZE);
+                body.push(0x45);
+                body.push(0x04);
+                body.push(BLOCK_VOID);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_PEN_SIZE);
+                body.push(0x0B);
+            }
             OP_CALL_PROC => {
                 // Format: OP_CALL_PROC, slot(u8), argc(u8) — stack has [arg0..arg{argc-1}] (up to 8 f64s)
                 if pc + 2 > ir.len() {
@@ -916,7 +982,16 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
                 emit_call(&mut body, FN_SKEY);
             }
             OP_PEN_CHANGE_SIZE => emit_call(&mut body, FN_PCHGSIZE),
-            OP_PEN_SET_COLOR_NUM => emit_call(&mut body, FN_PCOLOR),
+            OP_PEN_SET_COLOR_NUM => {
+                emit_local_tee(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_JPCOLOR);
+                body.push(0x45);
+                body.push(0x04);
+                body.push(BLOCK_VOID);
+                emit_local_get(&mut body, tmp_f64_a);
+                emit_call(&mut body, FN_PCOLOR);
+                body.push(0x0B);
+            }
             OP_PEN_SET_PARAM => {
                 if pc >= ir.len() {
                     return Err("Truncated OP_PEN_SET_PARAM".to_string());
@@ -1083,7 +1158,7 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     //  17: (f64) -> (i32)                  [n2s]
     //  18: (i32, f64, i32) -> ()           [lsetstr]
     let mut type_sec = Vec::new();
-    write_uleb(&mut type_sec, 19);
+    write_uleb(&mut type_sec, 20);
     // 0: (f64) -> (f64)
     type_sec.extend_from_slice(&[0x60, 1, VAL_F64, 1, VAL_F64]);
     // 1: (f64, f64, i32) -> (f64)
@@ -1133,9 +1208,11 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     type_sec.extend_from_slice(&[0x60, 1, VAL_F64, 1, VAL_I32]);
     // 18: (i32, f64, i32) -> ()
     type_sec.extend_from_slice(&[0x60, 3, VAL_I32, VAL_F64, VAL_I32, 0]);
+    // 19: (f64, f64) -> (i32) [jsetxy]
+    type_sec.extend_from_slice(&[0x60, 2, VAL_F64, VAL_F64, 1, VAL_I32]);
     write_section(&mut module, 1, &type_sec);
 
-    // Section 2: Import Section (1 memory + 71 host functions)
+    // Section 2: Import Section (1 memory + 82 host functions)
     let imports: &[(&str, u32)] = &[
         ("sin", 0),
         ("cos", 0),
@@ -1216,6 +1293,14 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
         ("sdist", 16),
         ("stouchobj", 14),
         ("stouchcol", 17),
+        // v5 Direct WASM-to-WASM Pen fast-path (75..81)
+        ("jsetxy", 19),
+        ("jsetx", 17),
+        ("jsety", 17),
+        ("jchgx", 17),
+        ("jchgy", 17),
+        ("jpcolor", 17),
+        ("jpsize", 17),
     ];
     let mut import_sec = Vec::new();
     write_uleb(&mut import_sec, 1 + imports.len() as u32);

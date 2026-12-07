@@ -260,4 +260,117 @@ impl StringPool {
         };
         scratch_str_to_f64(s)
     }
+
+    pub fn to_bool(&self, handle: u32) -> i32 {
+        let s = match self.strings.get(handle as usize) {
+            Some(v) => v.as_str(),
+            None => return 0,
+        };
+        if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false") {
+            0
+        } else {
+            1
+        }
+    }
+
+    pub fn bind_for_jit(&mut self) {
+        unsafe {
+            ACTIVE_STR_POOL_PTR = self as *mut StringPool as usize;
+            ACTIVE_STR_POOL_DEPTH += 1;
+        }
+    }
+
+    pub fn unbind_for_jit(&mut self) {
+        unsafe {
+            if ACTIVE_STR_POOL_DEPTH > 0 {
+                ACTIVE_STR_POOL_DEPTH -= 1;
+            }
+            if ACTIVE_STR_POOL_DEPTH == 0 {
+                ACTIVE_STR_POOL_PTR = 0;
+            }
+        }
+    }
+}
+
+static mut ACTIVE_STR_POOL_PTR: usize = 0;
+static mut ACTIVE_STR_POOL_DEPTH: u32 = 0;
+
+#[wasm_bindgen]
+pub fn jit_str_join(a: u32, b: u32) -> u32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        (&mut *(ACTIVE_STR_POOL_PTR as *mut StringPool)).join(a, b)
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_letter(h: u32, idx1: f64) -> u32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        (&mut *(ACTIVE_STR_POOL_PTR as *mut StringPool)).letter_of(h, idx1)
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_len(h: u32) -> f64 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0.0;
+        }
+        (&*(ACTIVE_STR_POOL_PTR as *const StringPool)).length_of(h)
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_eq(a: u32, b: u32) -> i32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        (&*(ACTIVE_STR_POOL_PTR as *const StringPool)).equals_ci(a, b)
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_contains(hay: u32, needle: u32) -> i32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        (&*(ACTIVE_STR_POOL_PTR as *const StringPool)).contains_ci(hay, needle)
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_from_f64(n: f64) -> u32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        (&mut *(ACTIVE_STR_POOL_PTR as *mut StringPool)).from_f64(n)
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_to_f64(h: u32) -> f64 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0.0;
+        }
+        (&*(ACTIVE_STR_POOL_PTR as *const StringPool)).to_f64(h)
+    }
+}
+
+#[wasm_bindgen]
+pub fn jit_str_to_bool(h: u32) -> i32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 {
+            return 0;
+        }
+        (&*(ACTIVE_STR_POOL_PTR as *const StringPool)).to_bool(h)
+    }
 }
