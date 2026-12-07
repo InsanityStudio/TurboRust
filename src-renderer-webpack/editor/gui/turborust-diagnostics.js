@@ -24,6 +24,7 @@ let lastSlowLogTime = 0;
 
 const jitCompiledProcs = new Set();
 const jitRejectedProcs = new Map();
+const procTimings = new Map();
 let jitErrorCount = 0;
 let lazyHydratedCount = 0;
 let lazyTotalCount = 0;
@@ -82,6 +83,20 @@ export const recordJitRejected = (procName, reason) => {
     }
 };
 
+export const recordProcTiming = (procName, isWasm, ms) => {
+    if (!procName || !(ms > 0)) return;
+    const key = `${isWasm ? 'WASM' : 'JS'}:${procName}`;
+    let entry = procTimings.get(key);
+    if (!entry) {
+        if (procTimings.size >= 120) return;
+        entry = {name: procName, mode: isWasm ? 'WASM' : 'JS', totalMs: 0, maxMs: 0, calls: 0};
+        procTimings.set(key, entry);
+    }
+    entry.totalMs += ms;
+    if (ms > entry.maxMs) entry.maxMs = ms;
+    entry.calls++;
+};
+
 export const recordJitError = (procName, err) => {
     jitErrorCount++;
     const msg = err && err.message ? err.message : String(err);
@@ -100,6 +115,7 @@ export const recordLazySkinHydrated = () => {
 export const resetProjectDiagCounters = () => {
     jitCompiledProcs.clear();
     jitRejectedProcs.clear();
+    procTimings.clear();
     jitErrorCount = 0;
     lazyTotalCount = 0;
     lazyHydratedCount = 0;
@@ -468,6 +484,16 @@ export const formatDiagnosticsReport = (vm) => {
             : ['Unbaked Live Stacks: none']),
         ...(prof.recentLongTasks.length > 0
             ? ['Recent Long Tasks (>50ms):', ...prof.recentLongTasks.map(lt => `  ${lt.ts} ${lt.ms}ms (${lt.attr})`)]
+            : []),
+        ...(procTimings.size > 0
+            ? [
+                '',
+                '--- Top Slowest Procedures (WASM vs JS, >=0.5ms calls) ---',
+                ...Array.from(procTimings.values())
+                    .sort((a, b) => b.totalMs - a.totalMs)
+                    .slice(0, 10)
+                    .map(p => `  [${p.mode}] ${p.name}: total=${Math.round(p.totalMs)}ms, max=${Math.round(p.maxMs * 10) / 10}ms, calls=${p.calls}`)
+            ]
             : []),
         ...(jitRejectedProcs.size > 0
             ? [

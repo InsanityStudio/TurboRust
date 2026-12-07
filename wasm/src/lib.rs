@@ -28,8 +28,9 @@ pub use pen::{
 };
 pub use spatial::{compute_transforms_batch, SpatialGrid};
 pub use strings::{
-    jit_str_contains, jit_str_eq, jit_str_from_f64, jit_str_gt, jit_str_join, jit_str_len,
-    jit_str_letter, jit_str_lt, jit_str_to_bool, jit_str_to_f64, StringPool,
+    jit_slist_get, jit_slist_push, jit_slist_set, jit_str_contains, jit_str_eq, jit_str_from_f64,
+    jit_str_gt, jit_str_join, jit_str_len, jit_str_letter, jit_str_lt, jit_str_to_bool,
+    jit_str_to_f64, StringPool,
 };
 use spatial::QuantizedColorMask;
 
@@ -414,6 +415,14 @@ impl FastListStore {
         };
         self.jit_lists[s] = ptr;
         self.jit_lists[s + 1] = len;
+    }
+
+    pub fn write_jit_list_len(&mut self, slot: u32, len: u32) {
+        let s = (slot as usize) * 2;
+        if s + 1 < self.jit_lists.len() {
+            self.jit_lists[s] = 0;
+            self.jit_lists[s + 1] = len as i32;
+        }
     }
 
     pub fn mark_dirty_by_handle(&mut self, handle: u32) {

@@ -19,7 +19,13 @@ import {
     StringPool
 } from '../../../wasm/pkg/turborust_wasm.js';
 import fastLists from './turborust-wasm-lists.js';
-import {recordDiag, recordJitCompiled, recordJitError, recordJitRejected} from './turborust-diagnostics.js';
+import {
+    recordDiag,
+    recordJitCompiled,
+    recordJitError,
+    recordJitRejected,
+    recordProcTiming
+} from './turborust-diagnostics.js';
 
 const {StackOpcode, InputOpcode, InputType} = require('scratch-vm/src/compiler/enums.js');
 
@@ -132,8 +138,10 @@ const OP_SENSING_DISTANCE = 0x8A;
 const OP_SENSING_TOUCHING_OBJ = 0x8B;
 const OP_SENSING_TOUCHING_COLOR = 0x8C;
 const OP_SENSING_CURRENT = 0x8D;
+const OP_SENSING_OF_VAR_NUM = 0x8E;
+const OP_SENSING_OF_VAR_STR = 0x8F;
 
-// v3/v6 Rust StringPool opcodes
+// v3/v6/v7 Rust StringPool opcodes
 const OP_STR_CONST = 0x90;
 const OP_STR_GET_VAR = 0x91;
 const OP_STR_SET_VAR = 0x92;
@@ -152,6 +160,7 @@ const OP_LOOKS_GET_COSTUME_NAME = 0x9E;
 const OP_SENSING_KEY_PRESSED_STR = 0x9F;
 const OP_STR_LT = 0xA0;
 const OP_STR_GT = 0xA1;
+const OP_EVENT_BROADCAST = 0xA2;
 
 const LOOKS_EFFECTS = ['color', 'fisheye', 'whirl', 'pixelate', 'mosaic', 'brightness', 'ghost'];
 const PEN_PARAMS = ['color', 'saturation', 'brightness', 'transparency'];
@@ -524,7 +533,7 @@ class IrEncoder {
         return slot;
     }
 
-    getListSlot (list, isMutated, isStr = false) {
+    getListSlot (list, isMutated, isStr = false, isNeutral = false) {
         if (!list || !list.id) return (this.fail(), 0);
         const key = `${list.scope}:${list.id}`;
         let slot = this.listMap.get(key);
@@ -536,14 +545,14 @@ class IrEncoder {
                 id: list.id,
                 name: list.name,
                 mutated: !!isMutated,
-                hasNumeric: !isStr,
+                hasNumeric: !isStr && !isNeutral,
                 hasStrings: !!isStr
             });
             this.listMap.set(key, slot);
         } else {
             if (isMutated) this.lists[slot].mutated = true;
             if (isStr) this.lists[slot].hasStrings = true;
-            else this.lists[slot].hasNumeric = true;
+            else if (!isNeutral) this.lists[slot].hasNumeric = true;
         }
         return slot;
     }
@@ -646,12 +655,6 @@ class IrEncoder {
         this.usesStrings = true;
         const op = input.opcode;
         const node = input.inputs;
-        // StringPool ops (join/letter/len/eq/contains) are direct WASM-to-WASM in v1.5+,
-        // and constant strings (sprite/costume names) have zero loop overhead.
-        // Only penalize JS-marshaled string list reads inside loops.
-        if (this.loopDepth > 0 && op === InputOpcode.LIST_GET) {
-            this.strOpsInLoops++;
-        }
 
         switch (op) {
         case InputOpcode.CONSTANT:
@@ -674,6 +677,8 @@ class IrEncoder {
         case InputOpcode.LOOKS_COSTUME_NAME:
             this.bytes.push(OP_LOOKS_GET_COSTUME_NAME);
             return true;
+        case InputOpcode.SENSING_OF_VAR:
+            return this.emitString(node.object) && this.emitStrConst(node.property) && (this.bytes.push(OP_SENSING_OF_VAR_STR), true);
         case InputOpcode.LIST_GET: {
             if (!node.index || !node.index.isAlwaysType(InputType.NUMBER_INTERPRETABLE | InputType.NUMBER_NAN)) {
                 return this.fail();
@@ -823,7 +828,7 @@ class IrEncoder {
             return this.emitNumber(node.index) && (this.bytes.push(OP_LIST_GET, slot), true);
         }
         case InputOpcode.LIST_LENGTH: {
-            const slot = this.getListSlot(node.list, false);
+            const slot = this.getListSlot(node.list, false, false, true);
             if (this.failed) return false;
             this.bytes.push(OP_LIST_LEN, slot);
             return true;
@@ -883,6 +888,8 @@ class IrEncoder {
             return true;
         case InputOpcode.SENSING_DISTANCE:
             return this.emitString(node.target) && (this.bytes.push(OP_SENSING_DISTANCE), true);
+        case InputOpcode.SENSING_OF_VAR:
+            return this.emitString(node.object) && this.emitStrConst(node.property) && (this.bytes.push(OP_SENSING_OF_VAR_NUM), true);
         default:
             return this.fail(`num:${op}`);
         }
@@ -1089,11 +1096,14 @@ class IrEncoder {
         }
 
         case StackOpcode.LIST_DELETE_ALL: {
-            const slot = this.getListSlot(node.list, true);
+            const slot = this.getListSlot(node.list, true, false, true);
             if (this.failed) return false;
             this.bytes.push(OP_LIST_DELETE_ALL, slot);
             return true;
         }
+
+        case StackOpcode.EVENT_BROADCAST:
+            return this.emitString(node.broadcast) && (this.bytes.push(OP_EVENT_BROADCAST), true);
 
         case StackOpcode.CONTROL_IF_ELSE: {
             if (!this.emitBool(node.condition)) return false;
@@ -1704,6 +1714,11 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             typeof strPool.bind_for_jit === 'function' &&
             typeof rawWasm.jit_str_join === 'function'
         );
+        const hasDirectWasmStringLists = Boolean(
+            hasDirectWasmStrings &&
+            typeof strPool.clear_str_list === 'function' &&
+            typeof rawWasm.jit_slist_get === 'function'
+        );
 
         const noopZero = () => 0;
 
@@ -1744,10 +1759,28 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     store.write_jit_list_meta(slot, list._trHandle);
                 }
             },
-            ldelall: hasDirectWasmLists ? rawWasm.jit_list_delete_all : (slot) => {
+            ldelall: (!hasStringLists && hasDirectWasmLists) ? rawWasm.jit_list_delete_all : (slot) => {
+                const desc = listDescs[slot];
                 const list = boundLists[slot];
-                store.clear_list_by_handle(list._trHandle);
-                store.write_jit_list_meta(slot, list._trHandle);
+                if (desc && desc.hasStrings && !desc.hasNumeric) {
+                    if (hasDirectWasmStringLists) {
+                        strPool.clear_str_list(slot);
+                    }
+                    fastLists.listDeleteAll(list);
+                    if (typeof store.write_jit_list_len === 'function') {
+                        store.write_jit_list_len(slot, 0);
+                    }
+                    return;
+                }
+                if (list._trHandle >= 0) {
+                    store.clear_list_by_handle(list._trHandle);
+                    store.write_jit_list_meta(slot, list._trHandle);
+                } else {
+                    fastLists.listDeleteAll(list);
+                    if (typeof store.write_jit_list_len === 'function') {
+                        store.write_jit_list_len(slot, 0);
+                    }
+                }
             },
             lidx: hasDirectWasmLists ? rawWasm.jit_list_index_of : (slot, val) => {
                 const list = boundLists[slot];
@@ -1944,19 +1977,19 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             scont: hasDirectWasmStrings ? rawWasm.jit_str_contains : (hay, needle) => (strPool ? strPool.contains_ci(hay, needle) : 0),
             n2s: hasDirectWasmStrings ? rawWasm.jit_str_from_f64 : (n) => (strPool ? strPool.from_f64(n) : 0),
             s2n: hasDirectWasmStrings ? rawWasm.jit_str_to_f64 : (h) => (strPool ? strPool.to_f64(h) : 0),
-            lgetstr: (slot, idx1) => {
+            lgetstr: hasDirectWasmStringLists ? rawWasm.jit_slist_get : (slot, idx1) => {
                 if (!strPool) return 0;
                 const list = boundLists[slot];
                 const v = fastLists.listGet(list, idx1);
                 if (typeof v === 'number') return strPool.from_f64(v);
                 return strPool.intern(String(v));
             },
-            lpushstr: (slot, h) => {
+            lpushstr: hasDirectWasmStringLists ? rawWasm.jit_slist_push : (slot, h) => {
                 if (!strPool) return;
                 const list = boundLists[slot];
                 fastLists.listAdd(list, strPool.get(h));
             },
-            lsetstr: (slot, idx1, h) => {
+            lsetstr: hasDirectWasmStringLists ? rawWasm.jit_slist_set : (slot, idx1, h) => {
                 if (!strPool) return;
                 const list = boundLists[slot];
                 fastLists.listReplace(list, idx1, strPool.get(h));
@@ -2046,6 +2079,30 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 case 6: return d.getSeconds();
                 default: return 0;
                 }
+            },
+            // --- v7 Sensing-of-var & broadcast imports ---
+            sofvarn: (objH, propH) => {
+                if (!strPool) return 0;
+                const objName = strPool.get(objH);
+                const propName = strPool.get(propH);
+                const t = objName === '_stage_' ? stage : runtime.getSpriteTargetByName(objName);
+                const v = t && t.lookupVariableByNameAndType(propName, '', true);
+                if (!v) return 0;
+                const n = Number(v.value);
+                return Number.isFinite(n) ? n : 0;
+            },
+            sofvars: (objH, propH) => {
+                if (!strPool) return 0;
+                const objName = strPool.get(objH);
+                const propName = strPool.get(propH);
+                const t = objName === '_stage_' ? stage : runtime.getSpriteTargetByName(objName);
+                const v = t && t.lookupVariableByNameAndType(propName, '', true);
+                return v ? strPool.intern(String(v.value)) : 0;
+            },
+            ebcast: (h) => {
+                if (!strPool) return;
+                if (boundWasmPenSkin || deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
+                runtime.startHats('event_whenbroadcastreceived', {BROADCAST_OPTION: strPool.get(h)});
             }
         };
 
@@ -2110,8 +2167,20 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     }
                 }
                 for (let i = 0; i < nLists; i++) {
-                    if (listDescs[i].hasNumeric) {
+                    const desc = listDescs[i];
+                    if (desc.hasNumeric) {
                         store.write_jit_list_meta(i, boundLists[i]._trHandle);
+                    } else if (desc.hasStrings && hasDirectWasmStringLists) {
+                        const arr = fastLists.getListValueForExternal(boundLists[i]);
+                        strPool.clear_str_list(i);
+                        for (let k = 0; k < arr.length; k++) {
+                            strPool.push_str_list_str(i, String(arr[k]));
+                        }
+                        if (typeof store.write_jit_list_len === 'function') {
+                            store.write_jit_list_len(i, arr.length);
+                        }
+                    } else if (typeof store.write_jit_list_len === 'function') {
+                        store.write_jit_list_len(i, fastLists.listLength(boundLists[i]));
                     }
                 }
 
@@ -2125,6 +2194,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 }
                 tryBindWasmPen();
 
+                const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
                 let ret;
                 if (numParams === 0) {
                     ret = runWasm(varsPtr, listsPtr);
@@ -2143,6 +2213,12 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     }
                     ret = runWasm.apply(null, callArgs);
                 }
+                if (t0 > 0) {
+                    const dt = performance.now() - t0;
+                    if (dt >= 0.5) {
+                        recordProcTiming(procLabel, true, dt);
+                    }
+                }
 
                 if (anyListMutated || strPool) {
                     fastLists.syncAllViewsAfterJit();
@@ -2154,8 +2230,16 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                     }
                 }
                 for (let i = 0; i < nLists; i++) {
-                    if (listDescs[i].mutated && listDescs[i].hasNumeric) {
+                    const desc = listDescs[i];
+                    if (desc.mutated && desc.hasNumeric) {
                         fastLists.syncListFromWasmAfterJit(boundLists[i]);
+                    } else if (desc.mutated && desc.hasStrings && hasDirectWasmStringLists) {
+                        const outLen = strPool.len_str_list(i);
+                        const outArr = new Array(outLen);
+                        for (let k = 0; k < outLen; k++) {
+                            outArr[k] = strPool.get_str_list_item(i, k);
+                        }
+                        fastLists.setListValue(boundLists[i], outArr);
                     }
                 }
 

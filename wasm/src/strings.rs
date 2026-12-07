@@ -55,6 +55,8 @@ pub struct StringPool {
     index: HashMap<String, u32>,
     /// Scratchpad buffer of `i32` string handles for WASM JIT string variables (up to 64 vars).
     jit_str_vars: Vec<i32>,
+    /// Direct WASM-to-WASM string list slots (up to 64 lists), each storing `StringPool` handles.
+    str_lists: Vec<Vec<u32>>,
 }
 
 const MAX_POOL_STRINGS: usize = 65_536;
@@ -71,6 +73,7 @@ impl StringPool {
             strings,
             index,
             jit_str_vars: vec![0; 64],
+            str_lists: (0..64).map(|_| Vec::new()).collect(),
         }
     }
 
@@ -273,6 +276,33 @@ impl StringPool {
         }
     }
 
+    pub fn clear_str_list(&mut self, slot: u32) {
+        if let Some(list) = self.str_lists.get_mut(slot as usize) {
+            list.clear();
+        }
+    }
+
+    pub fn push_str_list_str(&mut self, slot: u32, s: &str) {
+        let h = self.intern(s);
+        if let Some(list) = self.str_lists.get_mut(slot as usize) {
+            list.push(h);
+        }
+    }
+
+    pub fn len_str_list(&self, slot: u32) -> u32 {
+        self.str_lists.get(slot as usize).map(|v| v.len() as u32).unwrap_or(0)
+    }
+
+    pub fn get_str_list_item(&self, slot: u32, idx0: u32) -> String {
+        let h = self
+            .str_lists
+            .get(slot as usize)
+            .and_then(|v| v.get(idx0 as usize))
+            .copied()
+            .unwrap_or(0);
+        self.get(h)
+    }
+
     pub fn bind_for_jit(&mut self) {
         unsafe {
             ACTIVE_STR_POOL_PTR = self as *mut StringPool as usize;
@@ -424,5 +454,56 @@ pub fn jit_str_gt(a: u32, b: u32) -> i32 {
         let sa = pool.strings.get(a as usize).map(String::as_str).unwrap_or("");
         let sb = pool.strings.get(b as usize).map(String::as_str).unwrap_or("");
         if scratch_compare_str(sa, sb) == std::cmp::Ordering::Greater { 1 } else { 0 }
+    }
+}
+
+/// Direct WASM-to-WASM string list read: `item (idx1) of [slot]` -> `StringPool` handle.
+#[wasm_bindgen]
+pub fn jit_slist_get(slot: i32, idx1: f64) -> i32 {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return 0;
+        }
+        let pool = &*(ACTIVE_STR_POOL_PTR as *const StringPool);
+        let Some(list) = pool.str_lists.get(slot as usize) else {
+            return 0;
+        };
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx < 0 || (idx as usize) >= list.len() {
+            return 0;
+        }
+        list[idx as usize] as i32
+    }
+}
+
+/// Direct WASM-to-WASM string list push: `add (handle) to [slot]`.
+#[wasm_bindgen]
+pub fn jit_slist_push(slot: i32, handle: i32) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        if let Some(list) = pool.str_lists.get_mut(slot as usize) {
+            list.push(handle as u32);
+        }
+    }
+}
+
+/// Direct WASM-to-WASM string list replace: `replace item (idx1) of [slot] with (handle)`.
+#[wasm_bindgen]
+pub fn jit_slist_set(slot: i32, idx1: f64, handle: i32) {
+    unsafe {
+        if ACTIVE_STR_POOL_PTR == 0 || slot < 0 {
+            return;
+        }
+        let pool = &mut *(ACTIVE_STR_POOL_PTR as *mut StringPool);
+        let Some(list) = pool.str_lists.get_mut(slot as usize) else {
+            return;
+        };
+        let idx = (idx1.trunc() as isize) - 1;
+        if idx >= 0 && (idx as usize) < list.len() {
+            list[idx as usize] = handle as u32;
+        }
     }
 }

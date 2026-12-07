@@ -115,8 +115,10 @@ const OP_SENSING_DISTANCE: u8 = 0x8A;
 const OP_SENSING_TOUCHING_OBJ: u8 = 0x8B;
 const OP_SENSING_TOUCHING_COLOR: u8 = 0x8C;
 const OP_SENSING_CURRENT: u8 = 0x8D;
+const OP_SENSING_OF_VAR_NUM: u8 = 0x8E;
+const OP_SENSING_OF_VAR_STR: u8 = 0x8F;
 
-// Rust StringPool & Mixed String/List opcodes (v3/v6)
+// Rust StringPool & Mixed String/List opcodes (v3/v6/v7)
 const OP_STR_CONST: u8 = 0x90;
 const OP_STR_GET_VAR: u8 = 0x91;
 const OP_STR_SET_VAR: u8 = 0x92;
@@ -135,6 +137,7 @@ const OP_LOOKS_GET_COSTUME_NAME: u8 = 0x9E;
 const OP_SENSING_KEY_PRESSED_STR: u8 = 0x9F;
 const OP_STR_LT: u8 = 0xA0;
 const OP_STR_GT: u8 = 0xA1;
+const OP_EVENT_BROADCAST: u8 = 0xA2;
 
 // --- WASM Binary Constants ---
 const VAL_I32: u8 = 0x7F;
@@ -231,6 +234,10 @@ const FN_JPSIZE: u32 = 81;
 const FN_SLT: u32 = 82;
 const FN_SGT: u32 = 83;
 const FN_SCURRENT: u32 = 84;
+// v7 Sensing-of-var & broadcast imports (85..87):
+const FN_SOFVAR_NUM: u32 = 85;
+const FN_SOFVAR_STR: u32 = 86;
+const FN_BROADCAST: u32 = 87;
 
 fn write_uleb(out: &mut Vec<u8>, mut val: u32) {
     loop {
@@ -1117,6 +1124,10 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
                 emit_i32_const(&mut body, unit_id);
                 emit_call(&mut body, FN_SCURRENT);
             }
+            // --- v7 Sensing-of-var & broadcast ---
+            OP_SENSING_OF_VAR_NUM => emit_call(&mut body, FN_SOFVAR_NUM),
+            OP_SENSING_OF_VAR_STR => emit_call(&mut body, FN_SOFVAR_STR),
+            OP_EVENT_BROADCAST => emit_call(&mut body, FN_BROADCAST),
             OP_RETURN_VOID => {
                 emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
                 if has_return {
@@ -1177,7 +1188,7 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     //  17: (f64) -> (i32)                  [n2s]
     //  18: (i32, f64, i32) -> ()           [lsetstr]
     let mut type_sec = Vec::new();
-    write_uleb(&mut type_sec, 20);
+    write_uleb(&mut type_sec, 21);
     // 0: (f64) -> (f64)
     type_sec.extend_from_slice(&[0x60, 1, VAL_F64, 1, VAL_F64]);
     // 1: (f64, f64, i32) -> (f64)
@@ -1229,9 +1240,11 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
     type_sec.extend_from_slice(&[0x60, 3, VAL_I32, VAL_F64, VAL_I32, 0]);
     // 19: (f64, f64) -> (i32) [jsetxy]
     type_sec.extend_from_slice(&[0x60, 2, VAL_F64, VAL_F64, 1, VAL_I32]);
+    // 20: (i32, i32) -> (f64) [sofvarn]
+    type_sec.extend_from_slice(&[0x60, 2, VAL_I32, VAL_I32, 1, VAL_F64]);
     write_section(&mut module, 1, &type_sec);
 
-    // Section 2: Import Section (1 memory + 82 host functions)
+    // Section 2: Import Section (1 memory + 88 host functions)
     let imports: &[(&str, u32)] = &[
         ("sin", 0),
         ("cos", 0),
@@ -1324,6 +1337,10 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
         ("slt", 15),
         ("sgt", 15),
         ("scurrent", 16),
+        // v7 Sensing-of-var & broadcast (85..87)
+        ("sofvarn", 20),
+        ("sofvars", 15),
+        ("ebcast", 4),
     ];
     let mut import_sec = Vec::new();
     write_uleb(&mut import_sec, 1 + imports.len() as u32);
