@@ -268,36 +268,51 @@ class PenSkin extends Skin {
      * @param {number} x1 - the X coordinate of the end of the line.
      * @param {number} y1 - the Y coordinate of the end of the line.
      */
+    /**
+     * TurboRust: ensure the Rust WASM PenBuffer is initialized and the WebGL
+     * pen framebuffer draw region is active so WASM JIT loops can push lines
+     * directly into shared linear memory with zero per-segment JS dispatch.
+     * @returns {object|null}
+     */
+    _ensureWasmPenRegion () {
+        if (!this.instancedRendering || !this._vao) {
+            return null;
+        }
+        if (!this._wasmPen) {
+            this._wasmPen = createWasmPenBuffer();
+        }
+        if (!this._wasmPen) {
+            return null;
+        }
+        if (this._renderer._regionId !== this._lineOnBufferDrawRegionId) {
+            this._renderer.enterDrawRegion(this._lineOnBufferDrawRegionId);
+        }
+        return this._wasmPen;
+    }
+
     drawLine (penAttributes, x0, y0, x1, y1) {
         // TurboRust: pack instanced pen lines directly in Rust WASM linear memory
         // (zero JS vertex math + zero-copy Float32Array GPU upload)
-        if (this.instancedRendering && this._vao) {
-            if (!this._wasmPen) {
-                this._wasmPen = createWasmPenBuffer();
-            }
-            if (this._wasmPen) {
-                if (this._renderer._regionId !== this._lineOnBufferDrawRegionId) {
-                    this._renderer.enterDrawRegion(this._lineOnBufferDrawRegionId);
-                }
-                const penColor = penAttributes.color4f || DefaultPenAttributes.color4f;
-                const quality = this.renderQuality;
-                const diameter = penAttributes.diameter || DefaultPenAttributes.diameter;
-                if (!this._wasmPen.pushLine(
+        const wasmPen = this._ensureWasmPenRegion();
+        if (wasmPen) {
+            const penColor = penAttributes.color4f || DefaultPenAttributes.color4f;
+            const quality = this.renderQuality;
+            const diameter = penAttributes.diameter || DefaultPenAttributes.diameter;
+            if (!wasmPen.pushLine(
+                x0, y0, x1, y1,
+                penColor[0], penColor[1], penColor[2], penColor[3],
+                diameter, quality
+            )) {
+                this._flushLines();
+                wasmPen.pushLine(
                     x0, y0, x1, y1,
                     penColor[0], penColor[1], penColor[2], penColor[3],
                     diameter, quality
-                )) {
-                    this._flushLines();
-                    this._wasmPen.pushLine(
-                        x0, y0, x1, y1,
-                        penColor[0], penColor[1], penColor[2], penColor[3],
-                        diameter, quality
-                    );
-                }
-                this.attribute_index = this._wasmPen.floatLen();
-                this._silhouetteDirty = true;
-                return;
+                );
             }
+            this.attribute_index = wasmPen.floatLen();
+            this._silhouetteDirty = true;
+            return;
         }
 
         // For compatibility with Scratch 2.0, offset pen lines of width 1 and 3 so they're pixel-aligned.

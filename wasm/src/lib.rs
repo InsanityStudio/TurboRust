@@ -16,7 +16,10 @@ pub use blockly_layout::BlocklyLayoutEngine;
 pub use blockly_render::BlocklyRenderPacker;
 pub use blockly_spatial::{BlocklySpatialIndex, ConnectionGrid};
 pub use frame_batch::SpriteBatchBuffer;
-pub use ir_opt::fold_numeric_op;
+pub use ir_opt::{
+    fold_numeric_op, jit_acos, jit_asin, jit_atan, jit_cos, jit_exp, jit_ln, jit_log10, jit_pow10,
+    jit_sin, jit_tan,
+};
 pub use pen::PenBuffer;
 pub use spatial::{compute_transforms_batch, SpatialGrid};
 pub use strings::StringPool;
@@ -1196,5 +1199,51 @@ mod tests {
         grid.insert(2, 100.0, 120.0, 100.0, 120.0);
         let hits = grid.query(-5.0, 5.0, -5.0, 5.0, 99);
         assert_eq!(hits, vec![1]);
+    }
+
+    #[test]
+    fn jit_math_and_v4_opcodes_and_batch_effects() {
+        assert_eq!(jit_sin(90.0), 1.0);
+        assert_eq!(jit_cos(90.0), 0.0);
+        assert_eq!(jit_tan(90.0), f64::INFINITY);
+        assert_eq!(jit_tan(270.0), f64::NEG_INFINITY);
+        assert!((jit_asin(1.0) - 90.0).abs() < 1e-9);
+        assert!((jit_pow10(3.0) - 1000.0).abs() < 1e-9);
+
+        // v4 JIT opcodes: OP_CONST(0) -> OP_MOTION_STEP; OP_STR_CONST(0) -> OP_SENSING_DISTANCE -> OP_SET_VAR(0)
+        // OP_STR_CONST(0) -> OP_SENSING_TOUCHING_OBJ -> OP_BOOL_TO_F64 -> OP_SET_VAR(0)
+        // OP_CONST(0) -> OP_SENSING_TOUCHING_COLOR -> OP_BOOL_TO_F64 -> OP_SET_VAR(0)
+        let ir = vec![
+            0, 1, 0, 0, 0, 0,
+            0x01, 0, 0, 0x6F,
+            0x90, 0, 0, 0x8A, 0x40, 0,
+            0x90, 0, 0, 0x8B, 0x1E, 0x40, 0,
+            0x01, 0, 0, 0x8C, 0x1E, 0x40, 0,
+        ];
+        let wasm = jit::compile_ir_to_wasm(&ir, &[10.0]).expect("v4 JIT compile should succeed");
+        assert_eq!(&wasm[0..8], &[0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
+
+        // SpatialGrid::insert_batch + compute_transforms_batch
+        let params = [0.0f32, 0.0, 90.0, 100.0, 100.0, 10.0, 10.0, 20.0, 20.0];
+        let mut mats = [0.0f32; 16];
+        let mut aabbs = [0.0f32; 4];
+        compute_transforms_batch(1, &params, &mut mats, &mut aabbs);
+        let mut grid = SpatialGrid::new();
+        grid.insert_batch(&[7], &aabbs);
+        assert_eq!(grid.query(-1.0, 1.0, -1.0, 1.0, 99), vec![7]);
+
+        // SpriteBatchBuffer 19-float stride with ghost, color, brightness
+        let mut batch = SpriteBatchBuffer::new();
+        let res = batch.push_mat4_culled(
+            20.0, 0.0, 0.0, 0.0,
+            0.0, 20.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.8, 0.25, -0.1,
+            -240.0, 240.0, -180.0, 180.0,
+        );
+        assert_eq!(res, 1);
+        assert_eq!(batch.instance_count(), 1);
+        assert_eq!(batch.float_len(), 19);
     }
 }

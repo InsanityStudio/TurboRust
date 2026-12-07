@@ -1,8 +1,8 @@
 use wasm_bindgen::prelude::*;
 
 /// Floats per sprite instance for TurboRust WebGL2 `InstancedSpriteBatcher`:
-/// `[m0..m15 (column-major mat4), ghost (1 float)]` = 17 f32 values (68 bytes).
-pub const SPRITE_INSTANCE_STRIDE: usize = 17;
+/// `[m0..m15 (column-major mat4), ghost, color, brightness]` = 19 f32 values (76 bytes).
+pub const SPRITE_INSTANCE_STRIDE: usize = 19;
 pub const MAX_BATCH_SPRITES: usize = 4096;
 
 /// Rust WASM Frame Instance Packer & Frustum Culler for `RenderWebGL`.
@@ -54,7 +54,8 @@ impl SpriteBatchBuffer {
     }
 
     /// Frustum-culls a Scratch drawable's 4x4 model matrix against the stage bounds
-    /// and packs its 17 floats (`mat4` + `ghost`) directly into WASM linear memory.
+    /// and packs its 19 floats (`mat4` + `ghost` + `color` + `brightness`) directly
+    /// into WASM linear memory.
     ///
     /// Returns:
     /// - `1` if visible and packed
@@ -68,6 +69,8 @@ impl SpriteBatchBuffer {
         m8: f32, m9: f32, m10: f32, m11: f32,
         m12: f32, m13: f32, m14: f32, m15: f32,
         ghost: f32,
+        color: f32,
+        brightness: f32,
         stage_left: f32,
         stage_right: f32,
         stage_bottom: f32,
@@ -115,12 +118,14 @@ impl SpriteBatchBuffer {
         dst[14] = m14;
         dst[15] = m15;
         dst[16] = ghost;
+        dst[17] = color;
+        dst[18] = brightness;
         self.instance_count += 1;
         1
     }
 
     /// Computes a Scratch sprite's exact column-major 4x4 model matrix in Rust,
-    /// performs stage frustum culling, and packs all 17 floats into linear memory.
+    /// performs stage frustum culling, and packs all 19 floats into linear memory.
     #[allow(clippy::too_many_arguments)]
     pub fn push_transform_culled(
         &mut self,
@@ -134,6 +139,8 @@ impl SpriteBatchBuffer {
         rot_cx: f32,
         rot_cy: f32,
         ghost: f32,
+        color: f32,
+        brightness: f32,
         stage_left: f32,
         stage_right: f32,
         stage_bottom: f32,
@@ -169,7 +176,7 @@ impl SpriteBatchBuffer {
             m4, m5, 0.0, 0.0,
             0.0, 0.0, 1.0, 0.0,
             tx, ty, 0.0, 1.0,
-            ghost,
+            ghost, color, brightness,
             stage_left, stage_right, stage_bottom, stage_top,
         )
     }

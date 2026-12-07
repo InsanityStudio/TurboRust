@@ -101,6 +101,7 @@ const OP_PEN_CLEAR = 0x6B;
 const OP_PEN_STAMP = 0x6C;
 const OP_PEN_SET_SIZE = 0x6D;
 const OP_CALL_PROC = 0x6E;
+const OP_MOTION_STEP = 0x6F;
 
 // v3 Looks opcodes
 const OP_LOOKS_SHOW = 0x70;
@@ -116,7 +117,7 @@ const OP_LOOKS_CLEAR_EFFECTS = 0x79;
 const OP_LOOKS_SET_EFFECT = 0x7A;
 const OP_LOOKS_CHANGE_EFFECT = 0x7B;
 
-// v3 Sensing & Pen Color opcodes
+// v3/v4 Sensing & Pen Color opcodes
 const OP_SENSING_MOUSE_X = 0x80;
 const OP_SENSING_MOUSE_Y = 0x81;
 const OP_SENSING_MOUSE_DOWN = 0x82;
@@ -127,6 +128,9 @@ const OP_PEN_CHANGE_SIZE = 0x86;
 const OP_PEN_SET_COLOR_NUM = 0x87;
 const OP_PEN_SET_PARAM = 0x88;
 const OP_PEN_CHANGE_PARAM = 0x89;
+const OP_SENSING_DISTANCE = 0x8A;
+const OP_SENSING_TOUCHING_OBJ = 0x8B;
+const OP_SENSING_TOUCHING_COLOR = 0x8C;
 
 // v3 Rust StringPool opcodes
 const OP_STR_CONST = 0x90;
@@ -837,6 +841,8 @@ class IrEncoder {
         case InputOpcode.SENSING_TIME_DAYS_SINCE_2000:
             this.bytes.push(OP_SENSING_DAYS_2000);
             return true;
+        case InputOpcode.SENSING_DISTANCE:
+            return this.emitString(node.target) && (this.bytes.push(OP_SENSING_DISTANCE), true);
         default:
             return this.fail();
         }
@@ -909,6 +915,36 @@ class IrEncoder {
                 return true;
             }
             return this.emitString(node.key) && (this.bytes.push(OP_SENSING_KEY_PRESSED_STR), true);
+
+        case InputOpcode.SENSING_TOUCHING_OBJECT:
+            return this.emitString(node.object) && (this.bytes.push(OP_SENSING_TOUCHING_OBJ), true);
+
+        case InputOpcode.SENSING_TOUCHING_COLOR: {
+            const col = node.color;
+            if (!col) return this.fail();
+            if (col.opcode === InputOpcode.CONSTANT) {
+                const v = col.inputs && col.inputs.value;
+                let rgb = -1;
+                if (Array.isArray(v) && v.length >= 3) {
+                    rgb = ((v[0] & 0xFF) << 16) | ((v[1] & 0xFF) << 8) | (v[2] & 0xFF);
+                } else if (typeof v === 'number' && Number.isFinite(v)) {
+                    rgb = v & 0xFFFFFF;
+                } else if (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim())) {
+                    rgb = parseInt(v.trim().slice(1), 16);
+                }
+                if (rgb >= 0) {
+                    return this.emitConst(rgb) && (this.bytes.push(OP_SENSING_TOUCHING_COLOR), true);
+                }
+                return this.fail();
+            }
+            if (col.opcode === InputOpcode.CAST_COLOR && col.inputs && col.inputs.target && this.isGuaranteedNumeric(col.inputs.target)) {
+                return this.emitNumber(col.inputs.target) && (this.bytes.push(OP_SENSING_TOUCHING_COLOR), true);
+            }
+            if (this.isGuaranteedNumeric(col)) {
+                return this.emitNumber(col) && (this.bytes.push(OP_SENSING_TOUCHING_COLOR), true);
+            }
+            return this.fail();
+        }
 
         case InputOpcode.LIST_CONTAINS: {
             if (!this.isGuaranteedNumeric(node.item)) return this.fail();
@@ -1104,6 +1140,8 @@ class IrEncoder {
             return this.emitNumber(node.dy) && (this.bytes.push(OP_MOTION_CHANGE_Y), true);
         case StackOpcode.MOTION_DIRECTION_SET:
             return this.emitNumber(node.direction) && (this.bytes.push(OP_MOTION_SET_DIR), true);
+        case StackOpcode.MOTION_STEP:
+            return this.emitNumber(node.steps) && (this.bytes.push(OP_MOTION_STEP), true);
 
         // --- Pen (geometry + color/params) ---
         case StackOpcode.PEN_DOWN:
@@ -1384,11 +1422,19 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
     const procLabel = script.procedureCode || script.procedureVariant || 'wasm_proc';
     recordJitCompiled(procLabel);
 
-    return (jsFactory) => (thread) => {
-        const jsFn = jsFactory(thread);
+    return (jsFactoryOrGetter, isLazy = false) => (thread) => {
+        let cachedJsFn = null;
+        const getJsFn = () => {
+            if (!cachedJsFn) {
+                const factory = isLazy ? jsFactoryOrGetter() : jsFactoryOrGetter;
+                cachedJsFn = factory(thread);
+            }
+            return cachedJsFn;
+        };
         const store = fastLists.getFastListStore();
         const memory = fastLists.getWasmMemory();
-        if (!store || !memory) return jsFn;
+        const rawWasm = fastLists.getWasmExports();
+        if (!store || !memory) return getJsFn();
 
         const target = thread.target;
         const runtime = target.runtime;
@@ -1403,7 +1449,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             }
             const owner = d.scope === 'stage' ? stage : target;
             const v = owner.lookupVariableById(d.id);
-            if (!v) return jsFn;
+            if (!v) return getJsFn();
             boundVars[i] = v;
         }
 
@@ -1412,7 +1458,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             const d = strVarDescs[i];
             const owner = d.scope === 'stage' ? stage : target;
             const v = owner.lookupVariableById(d.id);
-            if (!v) return jsFn;
+            if (!v) return getJsFn();
             boundStrVars[i] = v;
         }
 
@@ -1421,7 +1467,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             const d = listDescs[i];
             const owner = d.scope === 'stage' ? stage : target;
             const l = owner.lookupVariableById(d.id);
-            if (!l) return jsFn;
+            if (!l) return getJsFn();
             boundLists[i] = l;
         }
 
@@ -1430,6 +1476,76 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
         const getPenState = () => {
             const pen = getPen();
             return pen && typeof pen._getPenState === 'function' ? pen._getPenState(target) : null;
+        };
+
+        // Direct WASM PenBuffer fast-path state (eliminates EventEmitter + penLine + drawLine overhead)
+        let deferredPosDirty = false;
+        let deferredPenSkin = null;
+        const touchRgb = [0, 0, 0];
+
+        const flushDeferredPenPos = () => {
+            if (deferredPenSkin && deferredPenSkin._wasmPen) {
+                deferredPenSkin.attribute_index = deferredPenSkin._wasmPen.floatLen();
+                deferredPenSkin._silhouetteDirty = true;
+                deferredPenSkin = null;
+                runtime.requestRedraw();
+            }
+            if (deferredPosDirty) {
+                deferredPosDirty = false;
+                if (runtime.renderer && target.drawableID >= 0) {
+                    runtime.renderer.updateDrawablePosition(target.drawableID, [target.x, target.y]);
+                }
+                if (target.visible) {
+                    runtime.requestRedraw();
+                }
+            }
+        };
+
+        const fastSetXY = (nx, ny) => {
+            if (target.isStage) return;
+            if (Number.isNaN(nx)) nx = 0;
+            if (Number.isNaN(ny)) ny = 0;
+            const pen = getPen();
+            const ps = pen && typeof pen._getPenState === 'function' ? pen._getPenState(target) : null;
+            if (
+                ps &&
+                ps.penDown &&
+                !target.interpolationData &&
+                pen._penSkinId >= 0 &&
+                runtime.renderer &&
+                runtime.renderer._allSkins
+            ) {
+                const fencing = runtime.runtimeOptions && runtime.runtimeOptions.fencing;
+                const stageW = (runtime.stageWidth || 480) * 0.5;
+                const stageH = (runtime.stageHeight || 360) * 0.5;
+                if (!fencing || (nx >= -stageW && nx <= stageW && ny >= -stageH && ny <= stageH)) {
+                    const penSkin = runtime.renderer._allSkins[pen._penSkinId];
+                    if (penSkin && typeof penSkin._ensureWasmPenRegion === 'function') {
+                        const wasmPen = penSkin._ensureWasmPenRegion();
+                        if (wasmPen) {
+                            const oldX = target.x;
+                            const oldY = target.y;
+                            target.x = nx;
+                            target.y = ny;
+                            const attrs = ps.penAttributes;
+                            const c = attrs.color4f;
+                            const diam = attrs.diameter || 1;
+                            const quality = penSkin.renderQuality;
+                            if (!wasmPen.pushLine(oldX, oldY, nx, ny, c[0], c[1], c[2], c[3], diam, quality)) {
+                                penSkin._flushLines();
+                                wasmPen.pushLine(oldX, oldY, nx, ny, c[0], c[1], c[2], c[3], diam, quality);
+                            }
+                            deferredPenSkin = penSkin;
+                            deferredPosDirty = true;
+                            return;
+                        }
+                    }
+                }
+            }
+            if (deferredPosDirty || deferredPenSkin) {
+                flushDeferredPenPos();
+            }
+            target.setXY(nx, ny);
         };
 
         let cachedCallBuf = null;
@@ -1447,16 +1563,17 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
 
         const envImports = {
             memory,
-            sin: scratchSin,
-            cos: scratchCos,
-            tan: scratchTan,
-            asin: scratchAsin,
-            acos: scratchAcos,
-            atan: scratchAtan,
-            ln: scratchLn,
-            log10: scratchLog10,
-            exp: scratchExp,
-            pow10: scratchPow10,
+            // Direct WASM-to-WASM math calls (bypass JS completely!) with JS fallback
+            sin: (rawWasm && typeof rawWasm.jit_sin === 'function') ? rawWasm.jit_sin : scratchSin,
+            cos: (rawWasm && typeof rawWasm.jit_cos === 'function') ? rawWasm.jit_cos : scratchCos,
+            tan: (rawWasm && typeof rawWasm.jit_tan === 'function') ? rawWasm.jit_tan : scratchTan,
+            asin: (rawWasm && typeof rawWasm.jit_asin === 'function') ? rawWasm.jit_asin : scratchAsin,
+            acos: (rawWasm && typeof rawWasm.jit_acos === 'function') ? rawWasm.jit_acos : scratchAcos,
+            atan: (rawWasm && typeof rawWasm.jit_atan === 'function') ? rawWasm.jit_atan : scratchAtan,
+            ln: (rawWasm && typeof rawWasm.jit_ln === 'function') ? rawWasm.jit_ln : scratchLn,
+            log10: (rawWasm && typeof rawWasm.jit_log10 === 'function') ? rawWasm.jit_log10 : scratchLog10,
+            exp: (rawWasm && typeof rawWasm.jit_exp === 'function') ? rawWasm.jit_exp : scratchExp,
+            pow10: (rawWasm && typeof rawWasm.jit_pow10 === 'function') ? rawWasm.jit_pow10 : scratchPow10,
             rand: scratchRand,
             lpush: (slot, val) => {
                 const list = boundLists[slot];
@@ -1503,18 +1620,35 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             getx: () => target.x,
             gety: () => target.y,
             getdir: () => target.direction,
-            setx: (x) => target.setXY(x, target.y),
-            sety: (y) => target.setXY(target.x, y),
-            setxy: (x, y) => target.setXY(x, y),
-            chgx: (dx) => target.setXY(target.x + dx, target.y),
-            chgy: (dy) => target.setXY(target.x, target.y + dy),
+            setx: (x) => fastSetXY(x, target.y),
+            sety: (y) => fastSetXY(target.x, y),
+            setxy: (x, y) => fastSetXY(x, y),
+            chgx: (dx) => fastSetXY(target.x + dx, target.y),
+            chgy: (dy) => fastSetXY(target.x, target.y + dy),
             setdir: (d) => target.setDirection(d),
-            pdown: () => { const p = getPen(); if (p) p._penDown(target); },
-            pup: () => { const p = getPen(); if (p) p._penUp(target); },
-            pclear: () => { const p = getPen(); if (p) p.clear(); },
-            pstamp: () => { const p = getPen(); if (p) p._stamp(target); },
+            pdown: () => {
+                if (deferredPosDirty) flushDeferredPenPos();
+                const p = getPen();
+                if (p) p._penDown(target);
+            },
+            pup: () => {
+                if (deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
+                const p = getPen();
+                if (p) p._penUp(target);
+            },
+            pclear: () => {
+                if (deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
+                const p = getPen();
+                if (p) p.clear();
+            },
+            pstamp: () => {
+                if (deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
+                const p = getPen();
+                if (p) p._stamp(target);
+            },
             psize: (sz) => { const p = getPen(); if (p) p._setPenSizeTo(sz, target); },
             callp: (slot, argc) => {
+                if (deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
                 const fullView = getCallScratchView();
                 for (let i = 0; i < nVars; i++) {
                     boundVars[i].value = fullView[i];
@@ -1660,7 +1794,45 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 strPool && runtime.ioDevices && runtime.ioDevices.keyboard &&
                 runtime.ioDevices.keyboard.getKeyIsDown(strPool.get(h))
                     ? 1 : 0
-            )
+            ),
+            // --- v4 Motion & Sensing expansion ---
+            mstep: (steps) => {
+                const rad = (90 - target.direction) * DEG_TO_RAD;
+                fastSetXY(target.x + (steps * Math.cos(rad)), target.y + (steps * Math.sin(rad)));
+            },
+            sdist: (h) => {
+                if (target.isStage || !strPool) return 10000;
+                const menu = strPool.get(h);
+                let tx = 0;
+                let ty = 0;
+                if (menu === '_mouse_') {
+                    if (runtime.ioDevices && runtime.ioDevices.mouse) {
+                        tx = runtime.ioDevices.mouse.getScratchX();
+                        ty = runtime.ioDevices.mouse.getScratchY();
+                    }
+                } else {
+                    const distTarget = runtime.getSpriteTargetByName(menu);
+                    if (!distTarget) return 10000;
+                    tx = distTarget.x;
+                    ty = distTarget.y;
+                }
+                const dx = target.x - tx;
+                const dy = target.y - ty;
+                return Math.sqrt((dx * dx) + (dy * dy));
+            },
+            stouchobj: (h) => {
+                if (!strPool) return 0;
+                if (deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
+                return target.isTouchingObject(strPool.get(h)) ? 1 : 0;
+            },
+            stouchcol: (rgb) => {
+                if (deferredPosDirty || deferredPenSkin) flushDeferredPenPos();
+                const n = rgb | 0;
+                touchRgb[0] = (n >> 16) & 0xFF;
+                touchRgb[1] = (n >> 8) & 0xFF;
+                touchRgb[2] = n & 0xFF;
+                return target.isTouchingColor(touchRgb) ? 1 : 0;
+            }
         };
 
         let runWasm;
@@ -1668,7 +1840,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             const inst = new WebAssembly.Instance(wasmModule, {env: envImports});
             runWasm = inst.exports.run;
         } catch (_) {
-            return jsFn;
+            return getJsFn();
         }
 
         const anyListMutated = listDescs.some(l => l.mutated && l.hasNumeric) || childProcVariants.length > 0;
@@ -1690,16 +1862,16 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
 
         return function turborustWasmJitDispatch () {
             if (jitDisabledForThread) {
-                return jsFn.apply(this, arguments);
+                return getJsFn().apply(this, arguments);
             }
             for (let i = 0; i < numParams; i++) {
                 if (typeof arguments[i] !== 'number') {
-                    return jsFn.apply(this, arguments);
+                    return getJsFn().apply(this, arguments);
                 }
             }
             for (let i = 0; i < nVars; i++) {
                 if (typeof boundVars[i].value !== 'number') {
-                    return jsFn.apply(this, arguments);
+                    return getJsFn().apply(this, arguments);
                 }
             }
             const poolMark = (strPool && activePoolDepth === 0) ? strPool.mark() : 0;
@@ -1708,7 +1880,7 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
                 for (let i = 0; i < nLists; i++) {
                     if (listDescs[i].hasNumeric) {
                         if (!fastLists.syncListToWasmForJit(boundLists[i])) {
-                            return jsFn.apply(this, arguments);
+                            return getJsFn().apply(this, arguments);
                         }
                     }
                 }
@@ -1765,8 +1937,11 @@ export const tryCompileProcedureToWasm = (script, irProcedures = null, targetNam
             } catch (err) {
                 jitDisabledForThread = true;
                 recordJitError(procLabel, err);
-                return jsFn.apply(this, arguments);
+                return getJsFn().apply(this, arguments);
             } finally {
+                if (deferredPosDirty || deferredPenSkin) {
+                    flushDeferredPenPos();
+                }
                 if (strPool) {
                     activePoolDepth--;
                     if (activePoolDepth === 0 && poolMark > 0) {

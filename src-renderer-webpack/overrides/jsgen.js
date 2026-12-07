@@ -1291,6 +1291,31 @@ class JSGenerator {
      * @returns {Function} The factory function for the script.
      */
     compile () {
+        // TurboRust: JIT-compile eligible warp procedures directly into native
+        // WebAssembly bytecode sharing FastListStore linear memory. When WASM JIT
+        // succeeds (and debug/testing hooks are off), defer JS codegen & scopedEval
+        // lazily so startup/compile hitches are eliminated unless a runtime fallback occurs.
+        const wasmWrapper = tryCompileProcedureToWasm(
+            this.script,
+            this.ir && this.ir.procedures,
+            this.target && this.target.getName ? this.target.getName() : null
+        );
+        if (wasmWrapper && !this.debug && !JSGenerator.testingApparatus) {
+            let cachedJsFactory = null;
+            const getJsFactory = () => {
+                if (!cachedJsFactory) {
+                    if (this.script.stack) {
+                        this.descendStack(this.script.stack, new Frame(false));
+                    }
+                    this.stopScript();
+                    const factory = this.createScriptFactory();
+                    cachedJsFactory = jsexecute.scopedEval(factory);
+                }
+                return cachedJsFactory;
+            };
+            return wasmWrapper(getJsFactory, true);
+        }
+
         if (this.script.stack) {
             this.descendStack(this.script.stack, new Frame(false));
         }
@@ -1298,15 +1323,7 @@ class JSGenerator {
 
         const factory = this.createScriptFactory();
         const fn = jsexecute.scopedEval(factory);
-
-        // TurboRust: JIT-compile pure numeric warp procedures containing loops directly
-        // into native WebAssembly bytecode sharing FastListStore linear memory.
-        const wasmWrapper = tryCompileProcedureToWasm(
-            this.script,
-            this.ir && this.ir.procedures,
-            this.target && this.target.getName ? this.target.getName() : null
-        );
-        const finalFn = wasmWrapper ? wasmWrapper(fn) : fn;
+        const finalFn = wasmWrapper ? wasmWrapper(fn, false) : fn;
 
         if (this.debug) {
             log.info(`JS: ${this.target.getName()}: compiled ${this.script.procedureCode || 'script'}`, factory);

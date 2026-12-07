@@ -84,6 +84,7 @@ const OP_PEN_CLEAR: u8 = 0x6B;
 const OP_PEN_STAMP: u8 = 0x6C;
 const OP_PEN_SET_SIZE: u8 = 0x6D;
 const OP_CALL_PROC: u8 = 0x6E;
+const OP_MOTION_STEP: u8 = 0x6F;
 
 // Looks opcodes (Full Hybrid TurboRust v3)
 const OP_LOOKS_SHOW: u8 = 0x70;
@@ -99,7 +100,7 @@ const OP_LOOKS_CLEAR_EFFECTS: u8 = 0x79;
 const OP_LOOKS_SET_EFFECT: u8 = 0x7A;
 const OP_LOOKS_CHANGE_EFFECT: u8 = 0x7B;
 
-// Sensing & Pen Color opcodes (v3)
+// Sensing & Pen Color opcodes (v3/v4)
 const OP_SENSING_MOUSE_X: u8 = 0x80;
 const OP_SENSING_MOUSE_Y: u8 = 0x81;
 const OP_SENSING_MOUSE_DOWN: u8 = 0x82;
@@ -110,6 +111,9 @@ const OP_PEN_CHANGE_SIZE: u8 = 0x86;
 const OP_PEN_SET_COLOR_NUM: u8 = 0x87;
 const OP_PEN_SET_PARAM: u8 = 0x88;
 const OP_PEN_CHANGE_PARAM: u8 = 0x89;
+const OP_SENSING_DISTANCE: u8 = 0x8A;
+const OP_SENSING_TOUCHING_OBJ: u8 = 0x8B;
+const OP_SENSING_TOUCHING_COLOR: u8 = 0x8C;
 
 // Rust StringPool & Mixed String/List opcodes (v3)
 const OP_STR_CONST: u8 = 0x90;
@@ -207,6 +211,11 @@ const FN_LSETSTR: u32 = 67;
 const FN_S2B: u32 = 68;
 const FN_LCOSTNAME: u32 = 69;
 const FN_SKEYSTR: u32 = 70;
+// v4 Motion/Sensing expansion (71..74):
+const FN_MSTEP: u32 = 71;
+const FN_SDIST: u32 = 72;
+const FN_STOUCHOBJ: u32 = 73;
+const FN_STOUCHCOL: u32 = 74;
 
 fn write_uleb(out: &mut Vec<u8>, mut val: u32) {
     loop {
@@ -1009,6 +1018,11 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
             OP_STR_TO_BOOL => emit_call(&mut body, FN_S2B),
             OP_LOOKS_GET_COSTUME_NAME => emit_call(&mut body, FN_LCOSTNAME),
             OP_SENSING_KEY_PRESSED_STR => emit_call(&mut body, FN_SKEYSTR),
+            // --- v4 Motion & Sensing expansion ---
+            OP_MOTION_STEP => emit_call(&mut body, FN_MSTEP),
+            OP_SENSING_DISTANCE => emit_call(&mut body, FN_SDIST),
+            OP_SENSING_TOUCHING_OBJ => emit_call(&mut body, FN_STOUCHOBJ),
+            OP_SENSING_TOUCHING_COLOR => emit_call(&mut body, FN_STOUCHCOL),
             OP_RETURN_VOID => {
                 emit_flush_vars(&mut body, vars_ptr_local, var_base_local, num_vars);
                 if has_return {
@@ -1197,6 +1211,11 @@ pub fn compile_ir_to_wasm(ir: &[u8], f64_consts: &[f64]) -> Result<Vec<u8>, Stri
         ("s2b", 14),
         ("lcostname", 8),
         ("skeystr", 14),
+        // v4 Motion & Sensing expansion (71..74)
+        ("mstep", 10),
+        ("sdist", 16),
+        ("stouchobj", 14),
+        ("stouchcol", 17),
     ];
     let mut import_sec = Vec::new();
     write_uleb(&mut import_sec, 1 + imports.len() as u32);

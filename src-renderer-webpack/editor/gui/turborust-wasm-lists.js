@@ -7,6 +7,8 @@ const EMPTY_F64 = new Float64Array(0);
 let store = null;
 /** @type {WebAssembly.Memory | null} */
 let wasmMemory = null;
+/** @type {Record<string, any> | null} */
+let wasmRawExports = null;
 /** @type {ArrayBuffer | null} */
 let lastWasmBuffer = null;
 /** @type {Promise<FastListStore | null> | null} */
@@ -44,6 +46,7 @@ export const initWasmLists = () => {
     if (!initPromise) {
         initPromise = initWasm({module_or_path: wasmUrl})
             .then((wasmExports) => {
+                wasmRawExports = wasmExports || null;
                 wasmMemory = wasmExports && wasmExports.memory ? wasmExports.memory : null;
                 lastWasmBuffer = wasmMemory ? wasmMemory.buffer : null;
                 store = new FastListStore();
@@ -66,6 +69,7 @@ if (typeof window !== 'undefined' && typeof WebAssembly !== 'undefined') {
 export const isWasmReady = () => store !== null && wasmMemory !== null;
 export const getFastListStore = () => store;
 export const getWasmMemory = () => wasmMemory;
+export const getWasmExports = () => wasmRawExports;
 
 export const syncListToWasmForJit = (list) => {
     if (!store || !wasmMemory || !list) {

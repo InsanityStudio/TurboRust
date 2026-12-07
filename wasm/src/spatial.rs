@@ -75,6 +75,25 @@ impl SpatialGrid {
         }
     }
 
+    /// Batch-insert drawables with flat `[left, right, bottom, top]` f32 AABBs in a single WASM call,
+    /// snapping outward to integer pixels (matching `Rectangle.snapToInt()`) so 1px edge touches are never missed.
+    #[wasm_bindgen]
+    pub fn insert_batch(&mut self, ids: &[i32], aabbs: &[f32]) {
+        let n = ids.len().min(aabbs.len() / 4);
+        for i in 0..n {
+            let drawable_id = ids[i];
+            if drawable_id < 0 {
+                continue;
+            }
+            let base = i * 4;
+            let left = (aabbs[base] as f64).floor();
+            let right = (aabbs[base + 1] as f64).ceil();
+            let bottom = (aabbs[base + 2] as f64).floor();
+            let top = (aabbs[base + 3] as f64).ceil();
+            self.insert(drawable_id, left, right, bottom, top);
+        }
+    }
+
     /// Query deduplicated candidate drawable IDs overlapping `[left, right] x [bottom, top]`.
     #[wasm_bindgen]
     pub fn query(

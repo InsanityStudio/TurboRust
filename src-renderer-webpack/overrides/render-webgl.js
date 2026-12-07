@@ -21,6 +21,7 @@ const tryWasmTouchingDrawables = wasmCollisionModule.tryWasmTouchingDrawables;
 const tryWasmTouchingColor = wasmCollisionModule.tryWasmTouchingColor;
 const queryWasmSpatialCandidates = wasmCollisionModule.queryWasmSpatialCandidates;
 const evictWasmSkinMask = wasmCollisionModule.evictWasmSkinMask;
+const batchUpdateDirtyTransformsWasm = wasmCollisionModule.batchUpdateDirtyTransformsWasm;
 const webglBatchModule = require('../editor/gui/turborust-webgl-batch.js');
 const InstancedSpriteBatcher = webglBatchModule.InstancedSpriteBatcher;
 const MAX_INSTANCES_PER_FLUSH = webglBatchModule.MAX_INSTANCES_PER_FLUSH;
@@ -2190,6 +2191,9 @@ class RenderWebGL extends EventEmitter {
 
         const numDrawables = drawables.length;
         const ghostMask = ShaderManager.EFFECT_INFO.ghost.mask;
+        const colorMask = ShaderManager.EFFECT_INFO.color.mask;
+        const brightnessMask = ShaderManager.EFFECT_INFO.brightness.mask;
+        const batchableEffectsMask = ghostMask | colorMask | brightnessMask;
         const hasEffectMaskOpt = Object.prototype.hasOwnProperty.call(opts, 'effectMask');
         const batcher = (
             drawMode === ShaderManager.DRAW_MODE.default &&
@@ -2198,6 +2202,11 @@ class RenderWebGL extends EventEmitter {
             this._trInstancedBatcher &&
             this._trInstancedBatcher.supported
         ) ? this._trInstancedBatcher : null;
+
+        // TurboRust: batch-compute dirty sprite 4x4 matrices in Rust WASM before the draw loop
+        if (numDrawables >= 16 && drawMode === ShaderManager.DRAW_MODE.default) {
+            batchUpdateDirtyTransformsWasm(drawables, this._allDrawables);
+        }
 
         let batchTexture = null;
         let batchFilter = 0;
@@ -2301,8 +2310,9 @@ class RenderWebGL extends EventEmitter {
 
             // TurboRust WebGL2 Instanced Batching + Rust WASM Frustum Culling Path:
             // Culls offscreen/invisible sprites in Rust WASM linear memory and batches >= 2
-            // consecutive zero-effect/ghost-only non-PenSkin drawables sharing texture & filter.
-            if (batcher && !(drawable.skin instanceof PenSkin) && (effectBits === 0 || effectBits === ghostMask)) {
+            // consecutive non-PenSkin drawables using any combination of ghost/color/brightness
+            // effects sharing texture & filter.
+            if (batcher && !(drawable.skin instanceof PenSkin) && (effectBits & ~batchableEffectsMask) === 0) {
                 const minMag = drawable.skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR;
                 if (
                     batchCount > 0 &&
@@ -2314,9 +2324,13 @@ class RenderWebGL extends EventEmitter {
                 const mat = dUniforms.u_modelMatrix;
                 if (mat && mat.length === 16) {
                     const ghostVal = (effectBits & ghostMask) ? dUniforms.u_ghost : 1.0;
+                    const colorVal = (effectBits & colorMask) ? dUniforms.u_color : 0.0;
+                    const brightnessVal = (effectBits & brightnessMask) ? dUniforms.u_brightness : 0.0;
                     const packed = batcher.pushMat4Culled(
                         mat,
                         ghostVal,
+                        colorVal,
+                        brightnessVal,
                         cullLeft,
                         cullRight,
                         cullBottom,
@@ -2331,6 +2345,8 @@ class RenderWebGL extends EventEmitter {
                         const retry = batcher.pushMat4Culled(
                             mat,
                             ghostVal,
+                            colorVal,
+                            brightnessVal,
                             cullLeft,
                             cullRight,
                             cullBottom,

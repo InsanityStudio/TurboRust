@@ -96,6 +96,102 @@ const canUseFastAffine = (drawable) => {
     return Boolean(drawable.skin._silhouette);
 };
 
+let gridIdsBuf = new Int32Array(256);
+let gridAabbsBuf = new Float32Array(256 * 4);
+let txParamsBuf = new Float32Array(256 * 9);
+let txMatsBuf = new Float32Array(256 * 16);
+let txAabbsBuf = new Float32Array(256 * 4);
+/** @type {Array<any>} */
+const txDirtyDrawables = [];
+
+const ensureGridScratch = (count) => {
+    if (count > gridIdsBuf.length) {
+        const cap = Math.max(count, gridIdsBuf.length * 2);
+        gridIdsBuf = new Int32Array(cap);
+        gridAabbsBuf = new Float32Array(cap * 4);
+    }
+};
+
+const ensureTxScratch = (count) => {
+    if (count > txDirtyDrawables.length && count * 9 > txParamsBuf.length) {
+        const cap = Math.max(count, (txParamsBuf.length / 9) * 2);
+        txParamsBuf = new Float32Array(cap * 9);
+        txMatsBuf = new Float32Array(cap * 16);
+        txAabbsBuf = new Float32Array(cap * 4);
+    }
+};
+
+/**
+ * Batch-compute 4x4 WebGL model matrices in Rust WASM (`compute_transforms_batch`)
+ * for dirty drawables before rendering a clone-heavy frame.
+ *
+ * @param {Array<number>} drawableIDs
+ * @param {Array<*>} allDrawables
+ */
+export const batchUpdateDirtyTransformsWasm = (drawableIDs, allDrawables) => {
+    if (!drawableIDs || drawableIDs.length < 16 || !isWasmReady() || typeof wasmComputeTransformsBatch !== 'function') {
+        return;
+    }
+    txDirtyDrawables.length = 0;
+    const len = drawableIDs.length;
+    ensureTxScratch(len);
+    let count = 0;
+    for (let i = 0; i < len; i++) {
+        const d = allDrawables[drawableIDs[i]];
+        if (
+            !d ||
+            !d._transformDirty ||
+            !d._visible ||
+            !d.skin ||
+            !d._matrix ||
+            !d._uniforms ||
+            d._uniforms.u_modelMatrix !== d._matrix ||
+            !d._position ||
+            !d._scale ||
+            typeof d._direction !== 'number'
+        ) {
+            continue;
+        }
+        const size = d.skin.size;
+        const rotCenter = d.skin.rotationCenter;
+        if (!size || !rotCenter || size[0] <= 0 || size[1] <= 0) {
+            continue;
+        }
+        const p = count * 9;
+        txParamsBuf[p] = d._position[0];
+        txParamsBuf[p + 1] = d._position[1];
+        txParamsBuf[p + 2] = d._direction;
+        txParamsBuf[p + 3] = d._scale[0];
+        txParamsBuf[p + 4] = d._scale[1];
+        txParamsBuf[p + 5] = rotCenter[0];
+        txParamsBuf[p + 6] = rotCenter[1];
+        txParamsBuf[p + 7] = size[0];
+        txParamsBuf[p + 8] = size[1];
+        txDirtyDrawables.push(d);
+        count++;
+    }
+    if (count < 8) {
+        txDirtyDrawables.length = 0;
+        return;
+    }
+    wasmComputeTransformsBatch(
+        count,
+        txParamsBuf.subarray(0, count * 9),
+        txMatsBuf.subarray(0, count * 16),
+        txAabbsBuf.subarray(0, count * 4)
+    );
+    for (let i = 0; i < count; i++) {
+        const d = txDirtyDrawables[i];
+        const m = d._matrix;
+        const mo = i * 16;
+        for (let k = 0; k < 16; k++) {
+            m[k] = txMatsBuf[mo + k];
+        }
+        d._transformDirty = false;
+    }
+    txDirtyDrawables.length = 0;
+};
+
 /**
  * Use the WASM uniform 2D SpatialGrid to narrow candidate drawable IDs in O(1)
  * cell lookups for clone-heavy scenes (>= 24 candidates).
@@ -116,7 +212,7 @@ export const queryWasmSpatialCandidates = (
     allowPrivateSkinAccess,
     TextBubbleSkin
 ) => {
-    if (!candidateIDs || candidateIDs.length < 48 || !bounds) {
+    if (!candidateIDs || candidateIDs.length < 24 || !bounds) {
         return null;
     }
     const grid = ensureSpatialGrid();
@@ -133,17 +229,45 @@ export const queryWasmSpatialCandidates = (
     );
     if (needsRebuild) {
         grid.clear();
-        for (let i = candidateIDs.length - 1; i >= 0; i--) {
-            const id = candidateIDs[i];
-            const d = allDrawables[id];
-            if (!d || !d.skin || !d._visible) continue;
-            if (d.skin instanceof TextBubbleSkin) continue;
-            if (!allowPrivateSkinAccess && d.skin.private) continue;
-            d.updateCPURenderAttributes();
-            const fb = d.getFastBounds();
-            // Always snapToInt BEFORE inserting so 1px edge touches are never missed!
-            fb.snapToInt();
-            grid.insert(id, fb.left, fb.right, fb.bottom, fb.top);
+        const useBatchInsert = typeof grid.insert_batch === 'function';
+        if (useBatchInsert) {
+            ensureGridScratch(candidateIDs.length);
+            let n = 0;
+            for (let i = candidateIDs.length - 1; i >= 0; i--) {
+                const id = candidateIDs[i];
+                const d = allDrawables[id];
+                if (!d || !d.skin || !d._visible) continue;
+                if (d.skin instanceof TextBubbleSkin) continue;
+                if (!allowPrivateSkinAccess && d.skin.private) continue;
+                d.updateCPURenderAttributes();
+                const fb = d.getFastBounds();
+                gridIdsBuf[n] = id;
+                const ao = n * 4;
+                gridAabbsBuf[ao] = fb.left;
+                gridAabbsBuf[ao + 1] = fb.right;
+                gridAabbsBuf[ao + 2] = fb.bottom;
+                gridAabbsBuf[ao + 3] = fb.top;
+                n++;
+            }
+            if (n > 0) {
+                grid.insert_batch(
+                    gridIdsBuf.subarray(0, n),
+                    gridAabbsBuf.subarray(0, n * 4)
+                );
+            }
+        } else {
+            for (let i = candidateIDs.length - 1; i >= 0; i--) {
+                const id = candidateIDs[i];
+                const d = allDrawables[id];
+                if (!d || !d.skin || !d._visible) continue;
+                if (d.skin instanceof TextBubbleSkin) continue;
+                if (!allowPrivateSkinAccess && d.skin.private) continue;
+                d.updateCPURenderAttributes();
+                const fb = d.getFastBounds();
+                // Always snapToInt BEFORE inserting so 1px edge touches are never missed!
+                fb.snapToInt();
+                grid.insert(id, fb.left, fb.right, fb.bottom, fb.top);
+            }
         }
         lastGridCandidateRef = candidateIDs;
         lastGridCandidateLen = candidateIDs.length;

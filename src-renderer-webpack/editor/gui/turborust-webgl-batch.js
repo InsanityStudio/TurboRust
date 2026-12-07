@@ -15,7 +15,7 @@ import {SpriteBatchBuffer} from '../../../wasm/pkg/turborust_wasm.js';
 import {isWasmReady, getWasmMemory, syncAllViewsAfterJit} from './turborust-wasm-lists.js';
 
 const MAX_INSTANCES_PER_FLUSH = 4096;
-const FLOATS_PER_INSTANCE = 17; // mat4 (16 floats) + ghost (1 float)
+const FLOATS_PER_INSTANCE = 19; // mat4 (16 floats) + effects vec3(ghost, color, brightness)
 const BYTES_PER_INSTANCE = FLOATS_PER_INSTANCE * 4;
 
 const INSTANCED_VERT = `#version 300 es
@@ -28,16 +28,16 @@ layout(location = 2) in vec4 a_col0;
 layout(location = 3) in vec4 a_col1;
 layout(location = 4) in vec4 a_col2;
 layout(location = 5) in vec4 a_col3;
-layout(location = 6) in float a_ghost;
+layout(location = 6) in vec3 a_effects;
 
 out vec2 v_texCoord;
-out float v_ghost;
+out vec3 v_effects;
 
 void main() {
     mat4 model = mat4(a_col0, a_col1, a_col2, a_col3);
     gl_Position = u_projectionMatrix * model * vec4(a_position, 0.0, 1.0);
     v_texCoord = a_texCoord;
-    v_ghost = a_ghost;
+    v_effects = a_effects;
 }
 `;
 
@@ -46,11 +46,55 @@ precision mediump float;
 uniform sampler2D u_skin;
 
 in vec2 v_texCoord;
-in float v_ghost;
+in vec3 v_effects; // x = ghost, y = color, z = brightness
 out vec4 outColor;
 
+vec3 convertRGB2HSV(vec3 rgb) {
+    const vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(rgb.bg, K.wz), vec4(rgb.gb, K.xy), step(rgb.b, rgb.g));
+    vec4 q = mix(vec4(p.xyw, rgb.r), vec4(rgb.r, p.yzx), step(p.x, rgb.r));
+    float d = q.x - min(q.w, q.y);
+    const float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 convertHSV2RGB(vec3 hsv) {
+    const vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(hsv.xxx + K.xyz) * 6.0 - K.www);
+    return hsv.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), hsv.y);
+}
+
 void main() {
-    outColor = texture(u_skin, v_texCoord) * v_ghost;
+    vec4 texColor = texture(u_skin, v_texCoord);
+    float ghost = v_effects.x;
+    float colorShift = v_effects.y;
+    float brightness = v_effects.z;
+    if (colorShift == 0.0 && brightness == 0.0) {
+        outColor = texColor * ghost;
+        return;
+    }
+    if (texColor.a <= 0.0) {
+        outColor = vec4(0.0);
+        return;
+    }
+    vec3 rgb = texColor.rgb / max(texColor.a, 1.0e-3);
+    if (colorShift != 0.0) {
+        vec3 hsv = convertRGB2HSV(rgb);
+        const float minLightness = 0.11 / 2.0;
+        const float minSaturation = 0.09;
+        if (hsv.z < minLightness) {
+            hsv = vec3(0.0, 1.0, minLightness);
+        } else if (hsv.y < minSaturation) {
+            hsv = vec3(0.0, minSaturation, hsv.z);
+        }
+        hsv.x = mod(hsv.x + colorShift, 1.0);
+        if (hsv.x < 0.0) hsv.x += 1.0;
+        rgb = convertHSV2RGB(hsv);
+    }
+    if (brightness != 0.0) {
+        rgb = clamp(rgb + vec3(brightness), vec3(0.0), vec3(1.0));
+    }
+    outColor = vec4(rgb * texColor.a, texColor.a) * ghost;
 }
 `;
 
@@ -111,12 +155,12 @@ export class InstancedSpriteBatcher {
     }
 
     /**
-     * Frustum-cull against stage bounds and pack a sprite's 4x4 model matrix + ghost
-     * into Rust WASM linear memory (or JS fallback).
+     * Frustum-cull against stage bounds and pack a sprite's 4x4 model matrix +
+     * ghost/color/brightness effects into Rust WASM linear memory (or JS fallback).
      *
      * @returns {number} 1 = packed, 0 = culled offscreen/invisible, 2 = buffer full
      */
-    pushMat4Culled (mat, ghost, stageLeft, stageRight, stageBottom, stageTop) {
+    pushMat4Culled (mat, ghost, color, brightness, stageLeft, stageRight, stageBottom, stageTop) {
         const wbuf = this._ensureWasmBuf();
         if (wbuf) {
             return wbuf.push_mat4_culled(
@@ -124,7 +168,7 @@ export class InstancedSpriteBatcher {
                 mat[4], mat[5], mat[6], mat[7],
                 mat[8], mat[9], mat[10], mat[11],
                 mat[12], mat[13], mat[14], mat[15],
-                ghost,
+                ghost, color, brightness,
                 stageLeft, stageRight, stageBottom, stageTop
             );
         }
@@ -145,6 +189,8 @@ export class InstancedSpriteBatcher {
         const dst = this.instanceData;
         for (let i = 0; i < 16; i++) dst[off + i] = mat[i];
         dst[off + 16] = ghost;
+        dst[off + 17] = color;
+        dst[off + 18] = brightness;
         this.jsCount++;
         return 1;
     }
@@ -215,9 +261,9 @@ export class InstancedSpriteBatcher {
                 gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, BYTES_PER_INSTANCE, col * 16);
                 gl.vertexAttribDivisor(loc, 1);
             }
-            // ghost opacity (location 6)
+            // effects vec3(ghost, color, brightness) (location 6)
             gl.enableVertexAttribArray(6);
-            gl.vertexAttribPointer(6, 1, gl.FLOAT, false, BYTES_PER_INSTANCE, 64);
+            gl.vertexAttribPointer(6, 3, gl.FLOAT, false, BYTES_PER_INSTANCE, 64);
             gl.vertexAttribDivisor(6, 1);
 
             gl.bindVertexArray(null);
