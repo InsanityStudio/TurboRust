@@ -9,6 +9,7 @@ mod blockly_spatial;
 mod frame_batch;
 mod ir_opt;
 mod jit;
+mod paint;
 mod pen;
 mod spatial;
 mod strings;
@@ -19,6 +20,11 @@ pub use frame_batch::SpriteBatchBuffer;
 pub use ir_opt::{
     fold_numeric_op, jit_acos, jit_asin, jit_atan, jit_cos, jit_exp, jit_ln, jit_log10, jit_pow10,
     jit_sin, jit_tan,
+};
+pub use paint::{
+    paint_diff_dirty_rect_rgba, paint_extract_svg_viewbox, paint_find_tight_bounds_rgba,
+    paint_flood_fill_rgba, paint_hash_str_hex, paint_preprocess_svg, paint_simplify_polyline,
+    paint_stamp_brush_rgba, PaintSpatialIndex,
 };
 pub use pen::{
     jit_pen_chg_x, jit_pen_chg_y, jit_pen_get_a, jit_pen_get_b, jit_pen_get_diam, jit_pen_get_g,

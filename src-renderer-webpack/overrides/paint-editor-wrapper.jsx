@@ -10,17 +10,16 @@ import getCostumeUrl, {getFullCostumeUrl} from 'scratch-gui/src/lib/get-costume-
 
 import {connect} from 'react-redux';
 import {Theme} from 'scratch-gui/src/lib/themes/index.js';
+import {initWasmPaint, hashSvgKeyFast} from '../editor/gui/turborust-wasm-paint.js';
 
 const MAX_SANITIZED_SVG_CACHE = 512;
 /** @type {Map<string, string>} */
 const sanitizedSvgCache = new Map();
 
 const getSanitizedSvgCached = (asset, rawSvg) => {
-    if (!asset || !asset.assetId) {
-        return sanitizeSvg.sanitizeSvgText(rawSvg);
-    }
-    const byteLength = asset.data ? asset.data.byteLength : rawSvg.length;
-    const key = `${asset.assetId}:${byteLength}`;
+    const key = asset && asset.assetId
+        ? `${asset.assetId}:${asset.data ? asset.data.byteLength : rawSvg.length}`
+        : `h:${hashSvgKeyFast(rawSvg)}`;
     const hit = sanitizedSvgCache.get(key);
     if (hit !== undefined) {
         sanitizedSvgCache.delete(key);
@@ -45,14 +44,20 @@ class PaintEditorWrapper extends React.Component {
             'handleUpdateFonts',
             'fontInlineFn'
         ]);
+        this._lastCommittedSvgKey = null;
         this.state = {
             fonts: this.props.vm.runtime.fontManager.getFonts()
         };
     }
     componentDidMount () {
+        initWasmPaint();
         this.props.vm.runtime.fontManager.on('change', this.handleUpdateFonts);
     }
     shouldComponentUpdate (nextProps, nextState) {
+        if (this.props.imageId !== nextProps.imageId ||
+            this.props.selectedCostumeIndex !== nextProps.selectedCostumeIndex) {
+            this._lastCommittedSvgKey = null;
+        }
         return this.props.imageId !== nextProps.imageId ||
             this.props.rtl !== nextProps.rtl ||
             this.props.name !== nextProps.name ||
@@ -73,12 +78,18 @@ class PaintEditorWrapper extends React.Component {
     }
     handleUpdateImage (isVector, image, rotationCenterX, rotationCenterY) {
         if (isVector) {
+            const commitKey = `${this.props.selectedCostumeIndex}:${hashSvgKeyFast(image)}:${rotationCenterX}:${rotationCenterY}`;
+            if (commitKey === this._lastCommittedSvgKey) {
+                return;
+            }
+            this._lastCommittedSvgKey = commitKey;
             this.props.vm.updateSvg(
                 this.props.selectedCostumeIndex,
                 image,
                 rotationCenterX,
                 rotationCenterY);
         } else {
+            this._lastCommittedSvgKey = null;
             this.props.vm.updateBitmap(
                 this.props.selectedCostumeIndex,
                 image,

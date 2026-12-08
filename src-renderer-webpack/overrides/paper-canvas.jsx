@@ -24,6 +24,12 @@ import {saveZoomLevel, setZoomLevelId} from 'scratch-paint/src/reducers/zoom-lev
 import {setImportingImage} from 'scratch-paint/src/lib/tw-is-importing-image';
 
 import styles from 'scratch-paint/src/containers/paper-canvas.css';
+import {
+    initWasmPaint,
+    preprocessSvgFast,
+    extractSvgViewBoxFast,
+    installPaperOptimizations
+} from '../editor/gui/turborust-wasm-paint.js';
 
 class PaperCanvas extends React.Component {
     constructor (props) {
@@ -40,6 +46,8 @@ class PaperCanvas extends React.Component {
         ]);
     }
     componentDidMount () {
+        initWasmPaint();
+        installPaperOptimizations(paper);
         paper.setup(this.canvas);
         paper.view.on('resize', this.onViewResize);
         resetZoom();
@@ -241,37 +249,10 @@ class PaperCanvas extends React.Component {
         setImportingImage(true);
 
         const paperCanvas = this;
-        // Pre-process SVG to prevent parsing errors (discussion from #213)
-        // 1. Remove svg: namespace on elements.
-        // TODO: remove
-        svg = svg.split(/<\s*svg:/).join('<');
-        svg = svg.split(/<\/\s*svg:/).join('</');
-        // 2. Add root svg namespace if it does not exist.
-        const svgAttrs = svg.match(/<svg [^>]*>/);
-        if (svgAttrs && svgAttrs[0].indexOf('xmlns=') === -1) {
-            svg = svg.replace(
-                '<svg ', '<svg xmlns="http://www.w3.org/2000/svg" ');
-        }
-
-        // TurboRust: extract root viewBox with a fast header regex instead of running
-        // a redundant full-document DOMParser parse before paper.project.importSVG.
-        let viewBox = null;
-        const svgOpenTagMatch = svg.match(/<svg\b[^>]*>/i);
-        if (svgOpenTagMatch) {
-            const vbMatch = svgOpenTagMatch[0].match(/\bviewBox\s*=\s*["']([^"']+)["']/i);
-            if (vbMatch) {
-                viewBox = vbMatch[1].trim().split(/[\s,]+/).map(parseFloat);
-            }
-        } else {
-            const parser = new DOMParser();
-            const svgDom = parser.parseFromString(svg, 'text/xml');
-            const rawVb = svgDom.documentElement && svgDom.documentElement.attributes.viewBox
-                ? svgDom.documentElement.attributes.viewBox.value.match(/\S+/g)
-                : null;
-            if (rawVb) {
-                viewBox = rawVb.map(parseFloat);
-            }
-        }
+        // TurboRust: single-pass Rust/WASM SVG namespace cleanup & root viewBox extraction
+        // (eliminates intermediate regex splits and full-document DOMParser parses).
+        svg = preprocessSvgFast(svg);
+        const viewBox = extractSvgViewBoxFast(svg);
 
         paper.project.importSVG(svg, {
             expandShapes: true,
@@ -384,7 +365,10 @@ class PaperCanvas extends React.Component {
                 this._wasHiddenZero = true;
                 return;
             }
-            paper.view.setViewSize(elemSize);
+            if (paper.view.viewSize.width !== elemSize.width ||
+                paper.view.viewSize.height !== elemSize.height) {
+                paper.view.setViewSize(elemSize);
+            }
 
             if (callback) callback();
         }, 0);
