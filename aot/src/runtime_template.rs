@@ -30,6 +30,23 @@ pub fn is_not_actually_zero(s: &str) -> bool {
 }
 
 #[inline]
+pub fn parse_scratch_num(t: &str) -> Option<f64> {
+    let b = t.as_bytes();
+    if b.len() >= 3 && b[0] == b'0' {
+        match b[1] {
+            b'x' | b'X' => return u64::from_str_radix(&t[2..], 16).ok().map(|v| v as f64),
+            b'b' | b'B' => return u64::from_str_radix(&t[2..], 2).ok().map(|v| v as f64),
+            b'o' | b'O' => return u64::from_str_radix(&t[2..], 8).ok().map(|v| v as f64),
+            _ => {}
+        }
+    }
+    match t.parse::<f64>() {
+        Ok(n) if !n.is_nan() => Some(n),
+        _ => None,
+    }
+}
+
+#[inline]
 pub fn str_as_strict_num(s: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
@@ -42,15 +59,15 @@ pub fn str_as_strict_num(s: &str) -> Option<f64> {
     if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.' | b'I' | b'i' | b'N' | b'n') {
         return None;
     }
-    match t.parse::<f64>() {
-        Ok(n) if !n.is_nan() => {
+    match parse_scratch_num(t) {
+        Some(n) => {
             if n == 0.0 && is_not_actually_zero(s) {
                 None
             } else {
                 Some(n)
             }
         }
-        _ => None,
+        None => None,
     }
 }
 
@@ -123,10 +140,7 @@ impl Value {
                 if t.is_empty() {
                     0.0
                 } else {
-                    match t.parse::<f64>() {
-                        Ok(n) if !n.is_nan() => n,
-                        _ => 0.0,
-                    }
+                    parse_scratch_num(t).unwrap_or(0.0)
                 }
             }
         }

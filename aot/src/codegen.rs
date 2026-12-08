@@ -1249,6 +1249,30 @@ fn run_main() {
             "looks_cleargraphiceffects" => {
                 self.line(&format!("self.targets[{t_idx}].brightness = 0.0; self.targets[{t_idx}].ghost = 0.0;"));
             }
+            "looks_switchbackdropto" => {
+                let s_idx = self.analyzed.stage_idx;
+                let inp = block.inputs.get("BACKDROP").unwrap_or(&Sb3Input::Empty);
+                let v = if let Sb3Input::BlockRef(bid) = inp {
+                    if let Some(cb) = target.blocks.get(bid) {
+                        if cb.opcode == "looks_backdrops" {
+                            if let Some(f) = cb.fields.get("BACKDROP") {
+                                format!("Value::from_str({:?})", f.value)
+                            } else {
+                                self.emit_val(t_idx, target, inp, arg_map)
+                            }
+                        } else {
+                            self.emit_val(t_idx, target, inp, arg_map)
+                        }
+                    } else {
+                        self.emit_val(t_idx, target, inp, arg_map)
+                    }
+                } else {
+                    self.emit_val(t_idx, target, inp, arg_map)
+                };
+                self.line(&format!(
+                    "{{ let _v = {v}; self.targets[{s_idx}].switch_costume(&_v, COSTUME_NAMES_T{s_idx}); }}"
+                ));
+            }
             "pen_stamp" => {
                 self.line(&format!(
                     "{{ let _c = COSTUME_NAMES_T{t_idx}.get(self.targets[{t_idx}].costume_idx).copied().unwrap_or(\"\"); if _c.len() == 1 {{ let _t = &self.targets[{t_idx}]; self.pen.stamp_char(_t.x, _t.y, _c.as_bytes()[0], _t.size, _t.brightness, _t.ghost); }} }}"
@@ -1271,10 +1295,16 @@ fn run_main() {
         match input {
             Sb3Input::Number(n) => fmt_f64(*n),
             Sb3Input::StringLit(s) => {
-                if let Ok(n) = s.trim().parse::<f64>() {
+                let trimmed = s.trim();
+                if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+                    if let Ok(v) = u64::from_str_radix(hex, 16) {
+                        return fmt_f64(v as f64);
+                    }
+                }
+                if let Ok(n) = trimmed.parse::<f64>() {
                     return fmt_f64(n);
                 }
-                if let Some(hex) = s.strip_prefix('#') {
+                if let Some(hex) = trimmed.strip_prefix('#') {
                     if let Ok(rgb) = u32::from_str_radix(hex, 16) {
                         return fmt_f64(rgb as f64);
                     }
@@ -1405,6 +1435,10 @@ fn run_main() {
                     "motion_direction" => format!("self.targets[{t_idx}].direction"),
                     "looks_size" => format!("self.targets[{t_idx}].size"),
                     "looks_costumenumbername" => format!("((self.targets[{t_idx}].costume_idx + 1) as f64)"),
+                    "looks_backdropnumbername" => {
+                        let s_idx = self.analyzed.stage_idx;
+                        format!("((self.targets[{s_idx}].costume_idx + 1) as f64)")
+                    }
                     "sensing_timer" => "self.start_time.elapsed().as_secs_f64()".to_string(),
                     "sensing_mousex" => "self.mouse_x".to_string(),
                     "sensing_mousey" => "self.mouse_y".to_string(),
@@ -1732,6 +1766,7 @@ fn run_main() {
                     | "motion_direction"
                     | "looks_size"
                     | "looks_costumenumbername"
+                    | "looks_backdropnumbername"
                     | "sensing_timer"
                     | "sensing_mousex"
                     | "sensing_mousey"
