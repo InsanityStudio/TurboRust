@@ -362,13 +362,13 @@ pub fn scratch_gt(a: &Value, b: &Value) -> bool {
     scratch_gt_slow(*a, *b)
 }
 
-#[inline]
+#[inline(always)]
 pub fn scratch_mod(a: f64, b: f64) -> f64 {
-    let mut r = a % b;
-    if r != 0.0 && !r.is_nan() && ((r < 0.0) != (b < 0.0)) {
-        r += b;
+    if b == 0.0 || !a.is_finite() || !b.is_finite() {
+        return f64::NAN;
     }
-    r
+    let r = a - (a / b).floor() * b;
+    if r == b { 0.0 } else { r }
 }
 
 #[inline]

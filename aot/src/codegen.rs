@@ -955,10 +955,9 @@ fn run_main() {
                 self.line("}");
             }
             "control_forever" => {
-                let bid_label = &block.id;
-                self.line("{ let mut _fg: u64 = 0; let _ft = std::time::Instant::now(); while !self.stopped {");
+                self.line("{ let mut _fg: u32 = 0; while !self.stopped {");
                 self.indent += 1;
-                self.line(&format!("_fg += 1; if (_fg & 65535) == 0 && _ft.elapsed().as_secs() >= 2 {{ eprintln!(\"[AOT] Loop guard broke forever {} after {{}} iters (pen_lines={{}})\", _fg, self.pen.total_lines_ever); break; }}", escape_fmt(bid_label)));
+                self.line("_fg = _fg.wrapping_add(1); if _fg == 50_000_000 { break; }");
                 if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
                     self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
                 }
@@ -972,10 +971,9 @@ fn run_main() {
                     block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
                     arg_map,
                 );
-                let bid_label = &block.id;
-                self.line(&format!("{{ let mut _wg: u64 = 0; let _wt = std::time::Instant::now(); while !({cond}) && !self.stopped {{"));
+                self.line(&format!("{{ let mut _wg: u32 = 0; while !({cond}) && !self.stopped {{"));
                 self.indent += 1;
-                self.line(&format!("_wg += 1; if (_wg & 65535) == 0 && _wt.elapsed().as_secs() >= 2 {{ eprintln!(\"[AOT] Loop guard broke repeat_until {} after {{}} iters (pen_lines={{}})\", _wg, self.pen.total_lines_ever); break; }}", escape_fmt(bid_label)));
+                self.line("_wg = _wg.wrapping_add(1); if _wg == 50_000_000 { break; }");
                 if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
                     self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
                 }
@@ -989,10 +987,9 @@ fn run_main() {
                     block.inputs.get("CONDITION").unwrap_or(&Sb3Input::Empty),
                     arg_map,
                 );
-                let bid_label = &block.id;
-                self.line(&format!("{{ let mut _wg: u64 = 0; let _wt = std::time::Instant::now(); while ({cond}) && !self.stopped {{"));
+                self.line(&format!("{{ let mut _wg: u32 = 0; while ({cond}) && !self.stopped {{"));
                 self.indent += 1;
-                self.line(&format!("_wg += 1; if (_wg & 65535) == 0 && _wt.elapsed().as_secs() >= 2 {{ eprintln!(\"[AOT] Loop guard broke while {} after {{}} iters (pen_lines={{}})\", _wg, self.pen.total_lines_ever); break; }}", escape_fmt(bid_label)));
+                self.line("_wg = _wg.wrapping_add(1); if _wg == 50_000_000 { break; }");
                 if let Some(Sb3Input::BlockRef(sub)) = block.inputs.get("SUBSTACK") {
                     self.emit_chain(t_idx, Some(sub.as_str()), arg_map);
                 }
