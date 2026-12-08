@@ -67,6 +67,8 @@ impl<'a> Codegen<'a> {
         self.indent += 1;
         self.line(&format!("pub targets: [TargetState; {}],", self.proj.targets.len().max(1)));
         self.line(&format!("pub active_hats: [bool; {}],", self.analyzed.hats.len().max(1)));
+        self.line(&format!("pub hat_time_ns: [u64; {}],", self.analyzed.hats.len().max(1)));
+        self.line(&format!("pub hat_calls: [u64; {}],", self.analyzed.hats.len().max(1)));
         self.line(&format!("pub active_procs: [bool; {}],", self.analyzed.procs.len().max(1)));
         self.line("pub pending_broadcasts: Vec<String>,");
         self.line("pub pen: PenBuffer,");
@@ -120,6 +122,8 @@ impl<'a> Codegen<'a> {
         self.indent -= 1;
         self.line("],");
         self.line(&format!("active_hats: [false; {}],", self.analyzed.hats.len().max(1)));
+        self.line(&format!("hat_time_ns: [0; {}],", self.analyzed.hats.len().max(1)));
+        self.line(&format!("hat_calls: [0; {}],", self.analyzed.hats.len().max(1)));
         self.line(&format!("active_procs: [false; {}],", self.analyzed.procs.len().max(1)));
         self.line("pending_broadcasts: Vec::new(),");
         self.line("pen: PenBuffer::new(),");
@@ -262,7 +266,11 @@ impl<'a> Codegen<'a> {
         for (msg, hat_indices) in &self.analyzed.broadcasts {
             let mut calls = String::new();
             for &h_idx in hat_indices {
-                let _ = write!(calls, "if !self.stopped {{ self.{}(); }} ", self.analyzed.hats[h_idx].fn_name);
+                let _ = write!(
+                    calls,
+                    "if !self.stopped {{ let _pt = std::time::Instant::now(); self.{}(); self.hat_time_ns[{h_idx}] += _pt.elapsed().as_nanos() as u64; self.hat_calls[{h_idx}] += 1; }} ",
+                    self.analyzed.hats[h_idx].fn_name
+                );
                 if hat_loops[h_idx].is_some() {
                     let _ = write!(calls, "self.active_hats[{h_idx}] = true; ");
                 }
@@ -270,6 +278,31 @@ impl<'a> Codegen<'a> {
             self.line(&format!("{:?} => {{ {} }}", msg, calls));
         }
         self.line("_ => {}");
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        self.line("}\n");
+
+        self.line("pub fn print_profile(&self) {");
+        self.indent += 1;
+        let hat_labels: Vec<String> = self
+            .analyzed
+            .hats
+            .iter()
+            .map(|h| match &h.kind {
+                HatKind::GreenFlag => format!("{:?}", format!("{} (flag)", h.fn_name)),
+                HatKind::Broadcast(m) => format!("{:?}", format!("{} (bcast {m:?})", h.fn_name)),
+                HatKind::KeyPressed(k) => format!("{:?}", format!("{} (key {k:?})", h.fn_name)),
+            })
+            .collect();
+        self.line(&format!("const LABELS: &[&str] = &[{}];", hat_labels.join(", ")));
+        self.line("let mut items: Vec<(usize, u64, u64)> = (0..LABELS.len()).map(|i| (i, self.hat_time_ns[i], self.hat_calls[i])).filter(|x| x.2 > 0).collect();");
+        self.line("items.sort_by(|a, b| b.1.cmp(&a.1));");
+        self.line("println!(\"=== Top Broadcast Hats by CPU Time ===\");");
+        self.line("for (i, ns, calls) in items.into_iter().take(12) {");
+        self.indent += 1;
+        self.line("let ms = ns as f64 / 1_000_000.0;");
+        self.line("println!(\"  {:>8.1} ms total | {:>6.2} ms/call ({:>4} calls) | {}\", ms, ms / calls as f64, calls, LABELS[i]);");
         self.indent -= 1;
         self.line("}");
         self.indent -= 1;
@@ -614,6 +647,7 @@ fn run_main() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
+            state.print_profile();
             return;
         }
         #[cfg(not(windows))]

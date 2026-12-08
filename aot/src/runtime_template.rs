@@ -750,7 +750,30 @@ impl TargetState {
         let r = ((c >> 16) & 0xFF) as u8;
         let g = ((c >> 8) & 0xFF) as u8;
         let b = (c & 0xFF) as u8;
-        self.pen_rgba = [r, g, b, if a == 0 { 255 } else { a }];
+        let alpha = if a == 0 { 255 } else { a };
+        self.pen_rgba = [r, g, b, alpha];
+        let rf = r as f64 / 255.0;
+        let gf = g as f64 / 255.0;
+        let bf = b as f64 / 255.0;
+        let max = rf.max(gf).max(bf);
+        let min = rf.min(gf).min(bf);
+        let d = max - min;
+        let h = if d == 0.0 {
+            0.0
+        } else if max == rf {
+            60.0 * (((gf - bf) / d).rem_euclid(6.0))
+        } else if max == gf {
+            60.0 * (((bf - rf) / d) + 2.0)
+        } else {
+            60.0 * (((rf - gf) / d) + 4.0)
+        };
+        let s = if max == 0.0 { 0.0 } else { d / max };
+        self.pen_hsva = [
+            h / 3.6,
+            s * 100.0,
+            max * 100.0,
+            (1.0 - (alpha as f64 / 255.0)) * 100.0,
+        ];
     }
 
     #[inline]
