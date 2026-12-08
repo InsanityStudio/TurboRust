@@ -4,18 +4,115 @@ pub const RUNTIME_RS: &str = r#"// =============================================
 // TurboRust AOT Native Runtime (Zero-GC, Exact Scratch 3.0 Semantics)
 // ============================================================================
 
-#[derive(Debug, Clone)]
-pub enum Value {
-    Num(f64),
-    Bool(bool),
-    InlineStr { len: u8, buf: [u8; 15] },
-    HeapStr(std::rc::Rc<str>),
+const QNAN_CANON: u64 = 0x7FF8_0000_0000_0000;
+const TAG_PREFIX: u64 = 0xFFF8_0000_0000_0000;
+const TAG_MASK: u64   = 0xFFFF_0000_0000_0000;
+const TAG_BOOL: u64   = 0xFFF9_0000_0000_0000;
+const TAG_STR: u64    = 0xFFFA_0000_0000_0000;
+
+struct PoolEntry {
+    text: String,
+    num_val: f64,
+    strict_num: Option<f64>,
+    bool_val: bool,
 }
 
-impl Default for Value {
+struct StringPool {
+    entries: Vec<PoolEntry>,
+    map: std::collections::HashMap<String, u32>,
+}
+
+impl StringPool {
+    fn new() -> Self {
+        let mut entries = Vec::with_capacity(256);
+        let map = std::collections::HashMap::with_capacity(256);
+        // ID 0 = ""
+        entries.push(PoolEntry {
+            text: String::new(),
+            num_val: 0.0,
+            strict_num: None,
+            bool_val: false,
+        });
+        // IDs 1..=128 = single ASCII bytes 0..=127 (O(1) intern without HashMap!)
+        for b in 0u8..128u8 {
+            let s = (b as char).to_string();
+            let t = s.trim();
+            let num_val = if t.is_empty() { 0.0 } else { parse_scratch_num(t).unwrap_or(0.0) };
+            let strict_num = str_as_strict_num(&s);
+            let bool_val = !(s.is_empty() || s == "0");
+            entries.push(PoolEntry { text: s, num_val, strict_num, bool_val });
+        }
+        Self { entries, map }
+    }
+
     #[inline]
+    fn intern(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        let bytes = s.as_bytes();
+        if bytes.len() == 1 && bytes[0] < 128 {
+            return (bytes[0] as u32) + 1;
+        }
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = self.entries.len() as u32;
+        let t = s.trim();
+        let num_val = if t.is_empty() { 0.0 } else { parse_scratch_num(t).unwrap_or(0.0) };
+        let strict_num = str_as_strict_num(s);
+        let bool_val = !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false"));
+        let owned = s.to_string();
+        self.map.insert(owned.clone(), id);
+        self.entries.push(PoolEntry { text: owned, num_val, strict_num, bool_val });
+        id
+    }
+}
+
+thread_local! {
+    static STR_POOL: std::cell::UnsafeCell<StringPool> = std::cell::UnsafeCell::new(StringPool::new());
+}
+
+#[inline]
+pub fn pool_intern(s: &str) -> u32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() == 1 && bytes[0] < 128 {
+        return (bytes[0] as u32) + 1;
+    }
+    STR_POOL.with(|cell| unsafe { (&mut *cell.get()).intern(s) })
+}
+
+#[inline]
+pub fn pool_num(id: u32) -> f64 {
+    STR_POOL.with(|cell| unsafe { (&*cell.get()).entries[id as usize].num_val })
+}
+
+#[inline]
+pub fn pool_strict_num(id: u32) -> Option<f64> {
+    STR_POOL.with(|cell| unsafe { (&*cell.get()).entries[id as usize].strict_num })
+}
+
+#[inline]
+pub fn pool_bool(id: u32) -> bool {
+    STR_POOL.with(|cell| unsafe { (&*cell.get()).entries[id as usize].bool_val })
+}
+
+#[inline]
+pub fn pool_with_str<R>(id: u32, f: impl FnOnce(&str) -> R) -> R {
+    STR_POOL.with(|cell| unsafe { f(&(&*cell.get()).entries[id as usize].text) })
+}
+
+/// 8-byte Copy NaN-boxed Scratch Value (zero Drop, zero heap clone, 1 CPU register).
+#[derive(Debug, Clone, Copy)]
+pub struct Value(pub u64);
+
+impl Default for Value {
+    #[inline(always)]
     fn default() -> Self {
-        Value::Num(0.0)
+        Value(0) // +0.0_f64
     }
 }
 
@@ -92,169 +189,177 @@ pub fn scratch_str_cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl Value {
-    #[inline]
+    #[allow(non_snake_case)]
+    #[inline(always)]
+    pub fn Num(n: f64) -> Self {
+        if n.is_nan() {
+            Value(QNAN_CANON)
+        } else {
+            Value(n.to_bits())
+        }
+    }
+
+    #[allow(non_snake_case)]
+    #[inline(always)]
+    pub const fn Bool(b: bool) -> Self {
+        Value(TAG_BOOL | (b as u64))
+    }
+
+    #[inline(always)]
     pub const fn empty_str() -> Self {
-        Value::InlineStr { len: 0, buf: [0u8; 15] }
+        Value(TAG_STR)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_str(s: &str) -> Self {
-        let bytes = s.as_bytes();
-        if bytes.len() <= 15 {
-            let mut buf = [0u8; 15];
-            buf[..bytes.len()].copy_from_slice(bytes);
-            Value::InlineStr { len: bytes.len() as u8, buf }
-        } else {
-            Value::HeapStr(std::rc::Rc::from(s))
-        }
+        Value(TAG_STR | (pool_intern(s) as u64))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn from_string(s: String) -> Self {
-        if s.len() <= 15 {
-            Self::from_str(&s)
-        } else {
-            Value::HeapStr(std::rc::Rc::from(s))
-        }
+        Value(TAG_STR | (pool_intern(&s) as u64))
     }
 
-    #[inline]
-    pub fn as_str_opt(&self) -> Option<&str> {
-        match self {
-            Value::InlineStr { len, buf } => {
-                std::str::from_utf8(&buf[..*len as usize]).ok()
-            }
-            Value::HeapStr(s) => Some(s.as_ref()),
-            _ => None,
-        }
+    #[inline(always)]
+    pub const fn is_tagged(self) -> bool {
+        (self.0 & TAG_PREFIX) == TAG_PREFIX
     }
 
-    #[inline]
+    #[inline(always)]
+    pub const fn is_str(self) -> bool {
+        (self.0 & TAG_MASK) == TAG_STR
+    }
+
+    #[inline(always)]
+    pub const fn is_bool(self) -> bool {
+        (self.0 & TAG_MASK) == TAG_BOOL
+    }
+
+    #[inline(always)]
     pub fn to_num(&self) -> f64 {
-        match self {
-            Value::Num(n) => if n.is_nan() { 0.0 } else { *n },
-            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
-            Value::InlineStr { .. } | Value::HeapStr(_) => {
-                let s = self.as_str_opt().unwrap_or("");
-                let t = s.trim();
-                if t.is_empty() {
-                    0.0
-                } else {
-                    parse_scratch_num(t).unwrap_or(0.0)
-                }
-            }
+        if !self.is_tagged() {
+            let n = f64::from_bits(self.0);
+            return if n.is_nan() { 0.0 } else { n };
         }
+        if self.is_bool() {
+            return if (self.0 & 1) != 0 { 1.0 } else { 0.0 };
+        }
+        pool_num(self.0 as u32)
     }
 
     #[inline]
     pub fn to_str(&self) -> String {
-        match self {
-            Value::InlineStr { .. } | Value::HeapStr(_) => {
-                self.as_str_opt().unwrap_or("").to_string()
-            }
-            Value::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
-            Value::Num(n) => {
-                if n.is_nan() {
-                    "NaN".to_string()
-                } else if *n == 0.0 {
-                    "0".to_string()
-                } else if n.is_infinite() {
-                    if *n > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() }
-                } else {
-                    format!("{n}")
-                }
+        if !self.is_tagged() {
+            let n = f64::from_bits(self.0);
+            if n.is_nan() {
+                return "NaN".to_string();
+            } else if n == 0.0 {
+                return "0".to_string();
+            } else if n.is_infinite() {
+                return if n > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() };
+            } else {
+                return format!("{n}");
             }
         }
+        if self.is_bool() {
+            return if (self.0 & 1) != 0 { "true".to_string() } else { "false".to_string() };
+        }
+        pool_with_str(self.0 as u32, |s| s.to_string())
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn to_bool(&self) -> bool {
-        match self {
-            Value::Bool(b) => *b,
-            Value::Num(n) => *n != 0.0 && !n.is_nan(),
-            Value::InlineStr { .. } | Value::HeapStr(_) => {
-                let s = self.as_str_opt().unwrap_or("");
-                !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false"))
-            }
+        if !self.is_tagged() {
+            let n = f64::from_bits(self.0);
+            return n != 0.0 && !n.is_nan();
         }
+        if self.is_bool() {
+            return (self.0 & 1) != 0;
+        }
+        pool_bool(self.0 as u32)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_strict_num(&self) -> Option<f64> {
-        match self {
-            Value::Num(n) => if n.is_nan() { None } else { Some(*n) },
-            Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Value::InlineStr { .. } | Value::HeapStr(_) => {
-                str_as_strict_num(self.as_str_opt().unwrap_or(""))
-            }
+        if !self.is_tagged() {
+            let n = f64::from_bits(self.0);
+            return if n.is_nan() { None } else { Some(n) };
         }
+        if self.is_bool() {
+            return Some(if (self.0 & 1) != 0 { 1.0 } else { 0.0 });
+        }
+        pool_strict_num(self.0 as u32)
     }
 }
 
-#[inline]
-pub fn scratch_eq(a: &Value, b: &Value) -> bool {
-    if let (Value::Num(x), Value::Num(y)) = (a, b) {
-        return *x == *y;
-    }
-    if let (Some(sa), Some(sb)) = (a.as_str_opt(), b.as_str_opt()) {
-        if let (Some(x), Some(y)) = (str_as_strict_num(sa), str_as_strict_num(sb)) {
-            return x == y;
-        }
-        return scratch_str_eq_ci(sa, sb);
-    }
+#[cold]
+fn scratch_eq_slow(a: Value, b: Value) -> bool {
     if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
         return x == y;
     }
-    match (a.as_str_opt(), b.as_str_opt()) {
-        (Some(sa), Some(sb)) => scratch_str_eq_ci(sa, sb),
-        (Some(sa), None) => scratch_str_eq_ci(sa, &b.to_str()),
-        (None, Some(sb)) => scratch_str_eq_ci(&a.to_str(), sb),
-        (None, None) => scratch_str_eq_ci(&a.to_str(), &b.to_str()),
+    if a.is_str() && b.is_str() {
+        return pool_with_str(a.0 as u32, |sa| pool_with_str(b.0 as u32, |sb| scratch_str_eq_ci(sa, sb)));
     }
+    scratch_str_eq_ci(&a.to_str(), &b.to_str())
 }
 
-#[inline]
-pub fn scratch_lt(a: &Value, b: &Value) -> bool {
-    if let (Value::Num(x), Value::Num(y)) = (a, b) {
-        return *x < *y;
+#[inline(always)]
+pub fn scratch_eq(a: &Value, b: &Value) -> bool {
+    if !a.is_tagged() && !b.is_tagged() {
+        return f64::from_bits(a.0) == f64::from_bits(b.0);
     }
-    if let (Some(sa), Some(sb)) = (a.as_str_opt(), b.as_str_opt()) {
-        if let (Some(x), Some(y)) = (str_as_strict_num(sa), str_as_strict_num(sb)) {
-            return x < y;
-        }
-        return scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Less;
+    if a.0 == b.0 {
+        return true;
     }
+    scratch_eq_slow(*a, *b)
+}
+
+#[cold]
+fn scratch_lt_slow(a: Value, b: Value) -> bool {
     if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
         return x < y;
     }
-    match (a.as_str_opt(), b.as_str_opt()) {
-        (Some(sa), Some(sb)) => scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Less,
-        (Some(sa), None) => scratch_str_cmp_ci(sa, &b.to_str()) == std::cmp::Ordering::Less,
-        (None, Some(sb)) => scratch_str_cmp_ci(&a.to_str(), sb) == std::cmp::Ordering::Less,
-        (None, None) => scratch_str_cmp_ci(&a.to_str(), &b.to_str()) == std::cmp::Ordering::Less,
+    if a.is_str() && b.is_str() {
+        return pool_with_str(a.0 as u32, |sa| {
+            pool_with_str(b.0 as u32, |sb| scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Less)
+        });
     }
+    scratch_str_cmp_ci(&a.to_str(), &b.to_str()) == std::cmp::Ordering::Less
 }
 
-#[inline]
-pub fn scratch_gt(a: &Value, b: &Value) -> bool {
-    if let (Value::Num(x), Value::Num(y)) = (a, b) {
-        return *x > *y;
+#[inline(always)]
+pub fn scratch_lt(a: &Value, b: &Value) -> bool {
+    if !a.is_tagged() && !b.is_tagged() {
+        return f64::from_bits(a.0) < f64::from_bits(b.0);
     }
-    if let (Some(sa), Some(sb)) = (a.as_str_opt(), b.as_str_opt()) {
-        if let (Some(x), Some(y)) = (str_as_strict_num(sa), str_as_strict_num(sb)) {
-            return x > y;
-        }
-        return scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Greater;
+    if a.0 == b.0 {
+        return false;
     }
+    scratch_lt_slow(*a, *b)
+}
+
+#[cold]
+fn scratch_gt_slow(a: Value, b: Value) -> bool {
     if let (Some(x), Some(y)) = (a.as_strict_num(), b.as_strict_num()) {
         return x > y;
     }
-    match (a.as_str_opt(), b.as_str_opt()) {
-        (Some(sa), Some(sb)) => scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Greater,
-        (Some(sa), None) => scratch_str_cmp_ci(sa, &b.to_str()) == std::cmp::Ordering::Greater,
-        (None, Some(sb)) => scratch_str_cmp_ci(&a.to_str(), sb) == std::cmp::Ordering::Greater,
-        (None, None) => scratch_str_cmp_ci(&a.to_str(), &b.to_str()) == std::cmp::Ordering::Greater,
+    if a.is_str() && b.is_str() {
+        return pool_with_str(a.0 as u32, |sa| {
+            pool_with_str(b.0 as u32, |sb| scratch_str_cmp_ci(sa, sb) == std::cmp::Ordering::Greater)
+        });
     }
+    scratch_str_cmp_ci(&a.to_str(), &b.to_str()) == std::cmp::Ordering::Greater
+}
+
+#[inline(always)]
+pub fn scratch_gt(a: &Value, b: &Value) -> bool {
+    if !a.is_tagged() && !b.is_tagged() {
+        return f64::from_bits(a.0) > f64::from_bits(b.0);
+    }
+    if a.0 == b.0 {
+        return false;
+    }
+    scratch_gt_slow(*a, *b)
 }
 
 #[inline]
@@ -359,37 +464,44 @@ pub fn scratch_math_op(op: &str, n: f64) -> f64 {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn list_f64_get(list: &[f64], idx_1based: f64) -> f64 {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() {
-        list[(i - 1) as usize]
-    } else {
-        0.0
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i < list.len() {
+            return list[i];
+        }
     }
+    0.0
 }
 
-#[inline]
+#[inline(always)]
 pub fn list_f64_replace(list: &mut [f64], idx_1based: f64, val: f64) {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() {
-        list[(i - 1) as usize] = val;
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i < list.len() {
+            list[i] = val;
+        }
     }
 }
 
 #[inline]
 pub fn list_f64_delete(list: &mut Vec<f64>, idx_1based: f64) {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() {
-        list.remove((i - 1) as usize);
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i < list.len() {
+            list.remove(i);
+        }
     }
 }
 
 #[inline]
 pub fn list_f64_insert(list: &mut Vec<f64>, idx_1based: f64, val: f64) {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() + 1 {
-        list.insert((i - 1) as usize, val);
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i <= list.len() {
+            list.insert(i, val);
+        }
     }
 }
 
@@ -403,47 +515,55 @@ pub fn list_f64_find(list: &[f64], val: f64) -> f64 {
     0.0
 }
 
-#[inline]
+#[inline(always)]
 pub fn list_val_get(list: &[Value], idx_1based: f64) -> Value {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() {
-        list[(i - 1) as usize].clone()
-    } else {
-        Value::empty_str()
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i < list.len() {
+            return list[i];
+        }
     }
+    Value::empty_str()
 }
 
-#[inline]
+#[inline(always)]
 pub fn list_val_get_num(list: &[Value], idx_1based: f64) -> f64 {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() {
-        list[(i - 1) as usize].to_num()
-    } else {
-        0.0
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i < list.len() {
+            return list[i].to_num();
+        }
     }
+    0.0
 }
 
-#[inline]
+#[inline(always)]
 pub fn list_val_replace(list: &mut [Value], idx_1based: f64, val: Value) {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() {
-        list[(i - 1) as usize] = val;
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i < list.len() {
+            list[i] = val;
+        }
     }
 }
 
 #[inline]
 pub fn list_val_delete(list: &mut Vec<Value>, idx_1based: f64) {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() {
-        list.remove((i - 1) as usize);
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i < list.len() {
+            list.remove(i);
+        }
     }
 }
 
 #[inline]
 pub fn list_val_insert(list: &mut Vec<Value>, idx_1based: f64, val: Value) {
-    let i = idx_1based.floor() as isize;
-    if i >= 1 && (i as usize) <= list.len() + 1 {
-        list.insert((i - 1) as usize, val);
+    if idx_1based >= 1.0 {
+        let i = (idx_1based as usize) - 1;
+        if i <= list.len() {
+            list.insert(i, val);
+        }
     }
 }
 
@@ -736,8 +856,8 @@ impl TargetState {
     #[inline]
     pub fn switch_costume(&mut self, val: &Value, names: &[&str]) {
         let n = names.len().max(1);
-        if let Some(s) = val.as_str_opt() {
-            if let Some(pos) = names.iter().position(|&nm| nm == s) {
+        if val.is_str() {
+            if let Some(pos) = pool_with_str(val.0 as u32, |s| names.iter().position(|&nm| nm == s)) {
                 self.costume_idx = pos;
                 return;
             }
