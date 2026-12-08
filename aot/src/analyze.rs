@@ -204,7 +204,9 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
     let mut list_by_id = BTreeMap::new();
     let mut list_by_name = BTreeMap::new();
 
-    // 1. Register all variables and lists, starting optimistically as F64 if initial values are numeric.
+    // 1. Register all variables and lists, starting optimistically as F64 if initial values are numeric
+    //    (or empty string "", which is demoted if ever compared to non-numeric or used in string ops).
+    let mut empty_init_vars: BTreeSet<String> = BTreeSet::new();
     let mut var_counter = 0usize;
     let mut list_counter = 0usize;
     for (t_idx, target) in proj.targets.iter().enumerate() {
@@ -213,6 +215,9 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
             let field_name = format!("v_{var_counter}");
             var_counter += 1;
             let ty = if is_json_strict_f64(init) {
+                VarType::F64
+            } else if matches!(init, JsonValue::Str(s) if s.is_empty()) {
+                empty_init_vars.insert(key.clone());
                 VarType::F64
             } else {
                 VarType::Value
@@ -493,6 +498,48 @@ pub fn analyze_project(proj: &Sb3Project) -> AnalyzedProject {
                                         .unwrap_or(false);
                                     if !val_is_num {
                                         dyn_list_keys.insert(lk);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "operator_equals" | "operator_lt" | "operator_gt" => {
+                        let op1 = block.inputs.get("OPERAND1").unwrap_or(&Sb3Input::Empty);
+                        let op2 = block.inputs.get("OPERAND2").unwrap_or(&Sb3Input::Empty);
+                        let n1 = input_is_proven_f64(
+                            t_idx, target, op1, &dyn_var_keys, &dyn_list_keys, &procs, &block_to_proc, &resolve_var_key, &resolve_list_key,
+                        );
+                        let n2 = input_is_proven_f64(
+                            t_idx, target, op2, &dyn_var_keys, &dyn_list_keys, &procs, &block_to_proc, &resolve_var_key, &resolve_list_key,
+                        );
+                        if !n2 {
+                            if let Sb3Input::VarRef { id, name } = op1 {
+                                if let Some(vk) = resolve_var_key(t_idx, Some(id), name) {
+                                    if empty_init_vars.contains(&vk) && !dyn_var_keys.contains(&vk) {
+                                        dyn_var_keys.insert(vk);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !n1 {
+                            if let Sb3Input::VarRef { id, name } = op2 {
+                                if let Some(vk) = resolve_var_key(t_idx, Some(id), name) {
+                                    if empty_init_vars.contains(&vk) && !dyn_var_keys.contains(&vk) {
+                                        dyn_var_keys.insert(vk);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "operator_join" | "operator_letter_of" | "operator_length" | "operator_contains" => {
+                        for inp in block.inputs.values() {
+                            if let Sb3Input::VarRef { id, name } = inp {
+                                if let Some(vk) = resolve_var_key(t_idx, Some(id), name) {
+                                    if empty_init_vars.contains(&vk) && !dyn_var_keys.contains(&vk) {
+                                        dyn_var_keys.insert(vk);
                                         changed = true;
                                     }
                                 }
