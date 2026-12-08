@@ -1447,6 +1447,7 @@ fn run_main() {
                         let m = b.fields.get("CURRENTMENU").map(|f| f.value.as_str()).unwrap_or("second");
                         format!("scratch_current({m:?})")
                     }
+                    "sensing_of" => self.emit_sensing_of(target, b, true),
                     "operator_lt" | "operator_gt" | "operator_equals" | "operator_and"
                     | "operator_or" | "operator_not" | "operator_contains"
                     | "data_listcontainsitem" | "argument_reporter_boolean" => {
@@ -1459,6 +1460,68 @@ fn run_main() {
                 }
             }
             _ => "0.0_f64".to_string(),
+        }
+    }
+
+    fn emit_sensing_of(&self, target: &Sb3Target, b: &Sb3Block, as_num: bool) -> String {
+        let prop = b.fields.get("PROPERTY").map(|f| f.value.as_str()).unwrap_or("");
+        let obj_name = match b.inputs.get("OBJECT") {
+            Some(Sb3Input::BlockRef(oid)) => target
+                .blocks
+                .get(oid)
+                .and_then(|ob| ob.fields.get("OBJECT"))
+                .map(|f| f.value.as_str())
+                .unwrap_or("_stage_"),
+            Some(Sb3Input::StringLit(s)) => s.as_str(),
+            _ => "_stage_",
+        };
+        let obj_idx = if obj_name == "_stage_" {
+            Some(self.analyzed.stage_idx)
+        } else {
+            self.proj.targets.iter().position(|t| t.name == obj_name)
+        };
+        let Some(oi) = obj_idx else {
+            return if as_num { "0.0_f64".to_string() } else { "Value::empty_str()".to_string() };
+        };
+        match prop {
+            "x position" => {
+                let e = format!("self.targets[{oi}].x");
+                if as_num { e } else { format!("Value::Num({e})") }
+            }
+            "y position" => {
+                let e = format!("self.targets[{oi}].y");
+                if as_num { e } else { format!("Value::Num({e})") }
+            }
+            "direction" => {
+                let e = format!("self.targets[{oi}].direction");
+                if as_num { e } else { format!("Value::Num({e})") }
+            }
+            "size" => {
+                let e = format!("self.targets[{oi}].size");
+                if as_num { e } else { format!("Value::Num({e})") }
+            }
+            "costume #" | "backdrop #" => {
+                let e = format!("((self.targets[{oi}].costume_idx + 1) as f64)");
+                if as_num { e } else { format!("Value::Num({e})") }
+            }
+            "costume name" | "backdrop name" => {
+                let e = format!("Value::from_str(COSTUME_NAMES_T{oi}.get(self.targets[{oi}].costume_idx).copied().unwrap_or(\"\"))");
+                if as_num { format!("({e}).to_num()") } else { e }
+            }
+            _ => {
+                if let Some(v) = self.analyzed.resolve_var(oi, None, prop) {
+                    match (v.ty, as_num) {
+                        (VarType::F64, true) => format!("self.{}", v.field_name),
+                        (VarType::F64, false) => format!("Value::Num(self.{})", v.field_name),
+                        (VarType::Value, true) => format!("self.{}.to_num()", v.field_name),
+                        (VarType::Value, false) => format!("self.{}.clone()", v.field_name),
+                    }
+                } else if as_num {
+                    "0.0_f64".to_string()
+                } else {
+                    "Value::empty_str()".to_string()
+                }
+            }
         }
     }
 
@@ -1509,6 +1572,7 @@ fn run_main() {
                         }
                         "Value::empty_str()".to_string()
                     }
+                    "sensing_of" => self.emit_sensing_of(target, b, false),
                     "argument_reporter_string_number" | "argument_reporter_boolean" => {
                         if let Some(name) = b.fields.get("VALUE").map(|f| &f.value) {
                             if let Some((pname, ty)) = arg_map.get(name) {
